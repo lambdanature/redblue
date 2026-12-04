@@ -14,9 +14,9 @@ one we're planning is for [redb](https://github.com/cberner/redb).
 The trailer is called the **LUE**, short for *Lock-Up Epilogue*. A sealed
 redb file is a redb plus a LUE.
 
-> **Status:** design stage. Nothing is implemented yet. The API below is a
-> sketch and will change. See the design in
-> [#1](https://github.com/lambdanature/redblue/issues/1).
+> **Status:** early. The `redblue` library and the `redblue` command work;
+> `redblue-redb` is not written yet. The API may still change before 1.0.
+> Design: [#1](https://github.com/lambdanature/redblue/issues/1).
 
 ## Why
 
@@ -42,7 +42,8 @@ also rewrite the digest.
 | Crate | For | What it does |
 | --- | --- | --- |
 | `redblue` | Any file | `seal`, `verify` and `unseal` on a path or an open file |
-| redb integration (planned) | redb databases | A redb `StorageBackend` that hides the seal from redb, drops it on write and can reseal on close |
+| `redblue-cli` | The shell | The `redblue` command, see below |
+| `redblue-redb` (planned) | redb databases | A redb `StorageBackend` that hides the seal from redb, drops it on write and can reseal on close |
 
 The core crate knows nothing about any storage system. Integrations are
 built on it, so users who only need file sealing don't pull in redb or any
@@ -56,14 +57,21 @@ redblue::seal("backup.tar")?;      // hash, append the LUE, fsync
 match redblue::verify("backup.tar")? {
     Status::Valid     => redblue::unseal("backup.tar")?,  // back to the original bytes
     Status::Corrupt   => { /* fetch another copy */ }
+    Status::DamagedSeal => { /* trailer itself damaged */ }
+    Status::UnsupportedVersion => { /* sealed by a newer redblue */ }
     Status::NotSealed => { /* never sealed, or changed since */ }
 }
 ```
 
-- **Seal:** hash the file plus the pre-UUID, append the LUE, fsync.
-- **Verify:** if the last 64 bytes aren't a LUE, report "not sealed".
-  Otherwise compare the stored digest with a fresh one: "valid" or
-  "corrupt".
+- **Seal:** hash the file plus the schema UUID, append the LUE, fsync.
+- **Verify:** one of five outcomes:
+  - **valid:** both UUIDs and the digest match.
+  - **corrupt:** both UUIDs match, the digest doesn't. The file changed.
+  - **damaged seal:** the UUIDs don't both match, but enough of their
+    bytes do. Probably a seal that was itself damaged.
+  - **unsupported version:** the fingerprint UUID matches, the schema UUID
+    is one this redblue doesn't know. Sealed by a newer redblue.
+  - **not sealed:** anything else.
 - **Unseal:** cut off the last 64 bytes.
 
 Without an integration, nothing removes the seal when another program
@@ -71,19 +79,51 @@ changes the file, so unseal before you edit. Programs that read a sealed
 file also see 64 extra bytes at the end; some formats tolerate that,
 others don't.
 
+## Command line
+
+```sh
+redblue seal FILE...
+redblue verify FILE...
+redblue unseal FILE...
+```
+
+`redblue verify` prints one line per file and exits with the most serious
+result:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | All files valid |
+| 1 | At least one corrupt |
+| 4 | At least one damaged seal |
+| 5 | At least one unsupported version |
+| 2 | At least one not sealed |
+| 3 | A file could not be checked (I/O error) |
+| 64 | Usage error |
+
+Error ranks above corrupt, then damaged seal, unsupported version and not
+sealed. A sealed
+file that was cut short has no trailer left and reports "not sealed", so
+for archives you know are sealed, treat any non-zero exit as a problem.
+
+The CLI is installed with `cargo install redblue-cli`.
+
 ## Trailer format
 
 64 bytes at the end of the file:
 
 | Offset | Size | Field |
 | --- | --- | --- |
-| 0 | 16 | Pre-UUID `f42a1511-f45e-4172-ba68-335984a5cf44` |
-| 16 | 32 | BLAKE3 digest of all preceding bytes, pre-UUID included |
-| 48 | 16 | Post-UUID `a5a6b59f-bb54-460e-9d4c-950e49076d4c` |
+| 0 | 16 | `redblue-schema-uuid` (v1) `f42a1511-f45e-4172-ba68-335984a5cf44` |
+| 16 | 32 | BLAKE3 digest of all preceding bytes, schema UUID included |
+| 48 | 16 | `redblue-fingerprint-uuid` `a5a6b59f-bb54-460e-9d4c-950e49076d4c` |
 
-The two UUIDs mark the trailer and also name the format and hash
-algorithm, so there are no separate version fields. UUIDs are stored as
-their 16 raw bytes. (The UUID values are still proposals.)
+The last 16 bytes, `redblue-fingerprint-uuid`, mark a redblue trailer and
+are the same in every version. The first 16, `redblue-schema-uuid`, name
+the version of the trailer format, including its hash algorithm and its
+length; the one above is version 1, which is always 64 bytes. A future
+version may instead store its length as a reverse varint just before the
+fingerprint UUID. There are no separate version fields. UUIDs are stored
+as their 16 raw bytes.
 
 ### Check a seal without redblue
 
@@ -97,7 +137,7 @@ tail -c 48 data.redb | head -c 32 | xxd -p -c 32    # stored digest
 
 ## redb integration (planned)
 
-The redb crate sits between redb and the file as a `StorageBackend`,
+The `redblue-redb` crate sits between redb and the file as a `StorageBackend`,
 passed to `Builder::create_with_backend`. redb never sees the trailer.
 There is no fork of redb and no change to its file format.
 
