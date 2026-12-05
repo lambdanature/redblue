@@ -11,17 +11,19 @@
 //!
 //! For WAL files (ADR-005 section 3) the entry also keeps immutable readers and read-write
 //! connections apart: across processes through the reader and writer bytes, and inside this
-//! process, where one handle's locks never conflict with each other, through counts.
+//! process, where one handle's locks never conflict with each other, through counts. Its seal
+//! lock guards the trailer the same two ways: the seal byte across processes, counts inside.
 
 use crate::file::{LOCK_RETRY, LOCK_TIMEOUT};
-use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, WRITER_BYTE};
+use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, SEAL_BYTE, WRITER_BYTE};
 use crate::report::CloseOutcome;
 use redblue::{Inspection, Storage};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Instant;
 
@@ -65,8 +67,8 @@ struct Entry {
     immutable: usize,
     /// The read-write connections this process has open on the file.
     writers: usize,
-    /// Whether a connection removed the seal since the file was last fully closed.
-    seal_removed: bool,
+    /// The seal lock, which guards the trailer.
+    seal: Arc<SealLock>,
     last_outcome: CloseOutcome,
 }
 
@@ -74,6 +76,148 @@ impl Entry {
     /// The handle the lock is taken on: the read-write one when there is one.
     fn active(&mut self) -> Option<&mut CoordLock> {
         self.rw.as_mut().or(self.ro.as_mut())
+    }
+
+    /// The seal lock and the seal byte on the active handle, for a reader of the trailer.
+    fn seal_for_reading(&self) -> (Arc<SealLock>, Option<CoordLock>) {
+        let handle = self.rw.as_ref().or(self.ro.as_ref());
+        (
+            Arc::clone(&self.seal),
+            handle.map(|handle| handle.on_byte(SEAL_BYTE)),
+        )
+    }
+}
+
+/// The seal lock of one file (ADR-005 implementation notes): guards the trailer. Shared while a
+/// connection inspects or verifies the trailer, exclusive while one cuts it off. Across
+/// processes it is the seal byte on the entry's coordination handle; inside this process,
+/// where one handle's locks never conflict, it is counted here.
+///
+/// Taken without the entry's lock held, and after SQLite's own lock on the main file: a holder
+/// of the seal lock never waits for the entry, so a holder of the entry may wait for the seal
+/// lock.
+pub(crate) struct SealLock {
+    state: Mutex<SealState>,
+    changed: Condvar,
+    /// Whether a connection removed the seal since the file was last fully closed. Outside
+    /// the entry, so cutting the trailer never needs the entry's lock.
+    removed: AtomicBool,
+}
+
+struct SealState {
+    /// The connections in this process inspecting or verifying the trailer.
+    readers: usize,
+    /// Whether a connection in this process is cutting the trailer off.
+    writer: bool,
+    /// The seal byte while this process holds it, shared for the readers or exclusive for the
+    /// writer.
+    byte: Option<CoordLock>,
+}
+
+impl SealLock {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(SealState {
+                readers: 0,
+                writer: false,
+                byte: None,
+            }),
+            changed: Condvar::new(),
+            removed: AtomicBool::new(false),
+        }
+    }
+
+    /// Takes the lock shared, waiting for a connection cutting the trailer here or in another
+    /// process. `byte` is the seal byte on a handle to the file, taken by the first reader in
+    /// this process; `None`, or a filesystem without locks, leaves only the count.
+    fn shared(self: &Arc<Self>, byte: Option<CoordLock>) -> io::Result<SealShared> {
+        let mut state = lock(&self.state);
+        while state.writer {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        // Waits for the byte with the state locked: the only ones it keeps waiting are other
+        // readers here, which would wait for the byte too
+        if state.readers == 0
+            && let Some(mut byte) = byte
+        {
+            match byte.wait_shared()? {
+                Acquire::Acquired => state.byte = Some(byte),
+                Acquire::Unsupported => {}
+                Acquire::Busy => unreachable!("waiting for a shared lock returned busy"),
+            }
+        }
+        state.readers += 1;
+        Ok(SealShared {
+            seal: Arc::clone(self),
+        })
+    }
+
+    /// Takes the lock exclusively, waiting for every reader and writer here and in other
+    /// processes. `byte` is the seal byte on a read-write handle to the file; `None` where
+    /// this process has none, since then only this process's own counts apply.
+    fn exclusive(self: &Arc<Self>, byte: Option<CoordLock>) -> io::Result<SealExclusive> {
+        let mut state = lock(&self.state);
+        while state.writer || state.readers > 0 {
+            state = self
+                .changed
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if let Some(mut byte) = byte {
+            match byte.wait_exclusive()? {
+                Acquire::Acquired => state.byte = Some(byte),
+                Acquire::Unsupported => {}
+                Acquire::Busy => unreachable!("waiting for an exclusive lock returned busy"),
+            }
+        }
+        state.writer = true;
+        Ok(SealExclusive {
+            seal: Arc::clone(self),
+        })
+    }
+
+    /// Lets go of the byte if this was the last holder here, and wakes the waiting.
+    fn leave(&self, writer: bool) {
+        let mut state = lock(&self.state);
+        if writer {
+            state.writer = false;
+        } else {
+            state.readers = state.readers.saturating_sub(1);
+        }
+        if state.readers == 0
+            && !state.writer
+            && let Some(mut byte) = state.byte.take()
+        {
+            // Nothing to report to: a byte left locked only delays other processes, and the
+            // next holder here takes it again on the same handle
+            let _ = byte.release();
+        }
+        self.changed.notify_all();
+    }
+}
+
+/// The seal lock held shared; let go when dropped.
+pub(crate) struct SealShared {
+    seal: Arc<SealLock>,
+}
+
+impl Drop for SealShared {
+    fn drop(&mut self) {
+        self.seal.leave(false);
+    }
+}
+
+/// The seal lock held exclusively; let go when dropped.
+struct SealExclusive {
+    seal: Arc<SealLock>,
+}
+
+impl Drop for SealExclusive {
+    fn drop(&mut self) {
+        self.seal.leave(true);
     }
 }
 
@@ -122,7 +266,7 @@ fn entry(id: FileId) -> Arc<Mutex<Entry>> {
             writer: None,
             immutable: 0,
             writers: 0,
-            seal_removed: false,
+            seal: Arc::new(SealLock::new()),
             last_outcome: CloseOutcome::StillOpen,
         }))
     }))
@@ -343,16 +487,18 @@ fn leave_role(entry: &mut Entry, role: Role) -> io::Result<()> {
 /// its end and, if sealed, cuts the trailer off, syncs, and records that the last close should
 /// seal the file again.
 ///
-/// Runs with the file's entry locked. The main file's hook and the `-wal` file's hook both
-/// come through here, so in one process an inspection that saw the seal cannot cut the file
-/// after another hook already removed it and SQLite wrote past the old end.
+/// Runs with the seal lock held exclusively, not the entry's lock. The main file's hook and
+/// the `-wal` file's hook both come through here, so no inspection that saw the seal can cut
+/// the file after another connection, here or in another process, already removed it and
+/// SQLite wrote past the old end; and nobody inspects or verifies the trailer meanwhile.
 pub(crate) fn remove_seal(id: &FileId, via: &mut dyn Storage) -> io::Result<()> {
     let entry = existing(id).ok_or_else(not_registered)?;
-    let mut entry = lock(&entry);
-    if cut_seal(via)? {
-        entry.seal_removed = true;
-    }
-    Ok(())
+    let (seal, byte) = {
+        let entry = lock(&entry);
+        let byte = entry.rw.as_ref().map(|rw| rw.on_byte(SEAL_BYTE));
+        (Arc::clone(&entry.seal), byte)
+    };
+    cut_seal_exclusive(&seal, byte, via)
 }
 
 /// [`remove_seal`] through the entry's read-write coordination handle, for a connection that
@@ -360,18 +506,42 @@ pub(crate) fn remove_seal(id: &FileId, via: &mut dyn Storage) -> io::Result<()> 
 /// `PermissionDenied` if the file could not be opened for writing.
 pub(crate) fn remove_seal_via_handle(id: &FileId) -> io::Result<()> {
     let entry = existing(id).ok_or_else(not_registered)?;
-    let mut entry = lock(&entry);
-    let entry = &mut *entry;
-    let Some(rw) = entry.rw.as_ref() else {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "the database file has no read-write coordination handle",
-        ));
+    let (seal, rw) = {
+        let entry = lock(&entry);
+        let Some(rw) = entry.rw.as_ref() else {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "the database file has no read-write coordination handle",
+            ));
+        };
+        (Arc::clone(&entry.seal), rw.on_byte(SEAL_BYTE))
     };
-    if cut_seal(&mut rw.file())? {
-        entry.seal_removed = true;
+    // Another lock on the same open: `rw` stays here for its file, the copy goes to the seal
+    let byte = rw.on_byte(SEAL_BYTE);
+    cut_seal_exclusive(&seal, Some(byte), &mut rw.file())
+}
+
+/// Takes `seal` exclusively (with `byte` across processes), cuts the trailer off `via` if it
+/// is sealed, and records the removal.
+fn cut_seal_exclusive(
+    seal: &Arc<SealLock>,
+    byte: Option<CoordLock>,
+    via: &mut dyn Storage,
+) -> io::Result<()> {
+    let _exclusive = seal.exclusive(byte)?;
+    if cut_seal(via)? {
+        seal.removed.store(true, Ordering::SeqCst);
     }
     Ok(())
+}
+
+/// Takes the seal lock of registered file `id` shared, for inspecting or verifying its
+/// trailer: waits while a connection here or in another process cuts it off. Take it after
+/// SQLite's own lock on the file, never while holding the file's entry.
+pub(crate) fn seal_shared(id: &FileId) -> io::Result<SealShared> {
+    let entry = existing(id).ok_or_else(not_registered)?;
+    let (seal, byte) = lock(&entry).seal_for_reading();
+    seal.shared(byte)
 }
 
 /// Cuts the trailer off `via` and syncs if it is sealed; `Ok(true)` if it was.
@@ -403,9 +573,18 @@ pub(crate) struct LastClose<'a> {
     /// An exclusive lock on it fails on Unix and works on Windows.
     pub(crate) read_only: bool,
     lock: Option<&'a mut CoordLock>,
+    seal: Arc<SealLock>,
 }
 
 impl LastClose<'_> {
+    /// Takes the seal lock shared, waiting while another process cuts the trailer off. Safe
+    /// with the entry locked: no holder of the seal lock waits for the entry, and no
+    /// connection in this process is left to hold it.
+    pub(crate) fn seal_shared(&self) -> io::Result<SealShared> {
+        let byte = self.lock.as_deref().map(|lock| lock.on_byte(SEAL_BYTE));
+        self.seal.shared(byte)
+    }
+
     /// Tries to take the coordination lock exclusively, without waiting: `Busy` while another
     /// process has the file open.
     pub(crate) fn try_exclusive(&mut self) -> io::Result<Acquire> {
@@ -442,13 +621,15 @@ pub(crate) fn release(
         return CloseOutcome::StillOpen;
     }
 
-    let seal_removed = entry.seal_removed;
+    let seal_removed = entry.seal.removed.load(Ordering::SeqCst);
     let read_only = entry.rw.is_none();
+    let seal = Arc::clone(&entry.seal);
     let mut outcome = {
         let mut last = LastClose {
             seal_removed,
             read_only,
             lock: entry.active(),
+            seal,
         };
         on_last(&mut last)
     };
@@ -470,7 +651,7 @@ pub(crate) fn release(
             };
         }
     }
-    entry.seal_removed = false;
+    entry.seal.removed.store(false, Ordering::SeqCst);
     entry.last_outcome = outcome.clone();
     outcome
 }
@@ -606,14 +787,16 @@ mod sys {
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
     use super::{
-        FileId, Role, acquire, existing, leave_immutable, release, remove_seal,
+        FileId, Role, SealLock, acquire, existing, leave_immutable, release, remove_seal,
         remove_seal_via_handle, try_immutable,
     };
-    use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
+    use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, SEAL_BYTE};
     use crate::report::{CloseOutcome, close_outcome};
     use std::fs::{File, OpenOptions};
     use std::path::PathBuf;
     use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
 
     fn scratch() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -885,6 +1068,68 @@ mod tests {
         release(&ro, Role::Immutable, |_| CloseOutcome::StillSealed);
         let rw = acquire(&path, true).unwrap();
         release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+    }
+
+    fn seal_byte(path: &std::path::Path) -> CoordLock {
+        let file = OpenOptions::new().read(true).write(true).open(path);
+        CoordLock::new(Arc::new(file.unwrap()), SEAL_BYTE)
+    }
+
+    /// Runs `take` on another thread and reports how long it waited, while `held` stays held
+    /// for 200 ms.
+    fn waits_for<H: Send + 'static>(held: H, take: impl FnOnce() + Send + 'static) -> Duration {
+        let start = Instant::now();
+        let taker = thread::spawn(move || {
+            take();
+            start.elapsed()
+        });
+        thread::sleep(Duration::from_millis(200));
+        drop(held);
+        taker.join().unwrap()
+    }
+
+    #[test]
+    fn seal_byte_keeps_a_cut_out_while_another_process_reads() {
+        let (_dir, path) = scratch();
+        // Two seal locks with their own opens of the file stand for two processes
+        let (here, there) = (Arc::new(SealLock::new()), Arc::new(SealLock::new()));
+        let reading = here.shared(Some(seal_byte(&path))).unwrap();
+        let byte = seal_byte(&path);
+        let waited = waits_for(reading, move || {
+            drop(there.exclusive(Some(byte)).unwrap());
+        });
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+    }
+
+    #[test]
+    fn seal_byte_keeps_reads_out_while_another_process_cuts() {
+        let (_dir, path) = scratch();
+        let (here, there) = (Arc::new(SealLock::new()), Arc::new(SealLock::new()));
+        let cutting = here.exclusive(Some(seal_byte(&path))).unwrap();
+        let byte = seal_byte(&path);
+        let waited = waits_for(cutting, move || {
+            drop(there.shared(Some(byte)).unwrap());
+        });
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+    }
+
+    #[test]
+    fn seal_lock_keeps_a_cut_out_while_this_process_reads() {
+        let (_dir, path) = scratch();
+        let file = seal_byte(&path);
+        let seal = Arc::new(SealLock::new());
+        // Two readers on one handle: the byte stays held until both let go
+        let first = seal.shared(Some(file.on_byte(SEAL_BYTE))).unwrap();
+        let second = seal.shared(Some(file.on_byte(SEAL_BYTE))).unwrap();
+        drop(first);
+        assert_eq!(seal_byte(&path).try_exclusive().unwrap(), Acquire::Busy);
+        let (cutter, byte) = (Arc::clone(&seal), file.on_byte(SEAL_BYTE));
+        let waited = waits_for(second, move || {
+            drop(cutter.exclusive(Some(byte)).unwrap());
+        });
+        assert!(waited >= Duration::from_millis(150), "{waited:?}");
+        // All let go: another process can cut
+        assert_eq!(seal_byte(&path).try_exclusive().unwrap(), Acquire::Acquired);
     }
 
     #[test]

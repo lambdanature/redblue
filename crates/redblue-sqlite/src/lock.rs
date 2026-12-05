@@ -31,6 +31,12 @@ pub(crate) const READER_BYTE: u64 = (1 << 62) + 1022;
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 pub(crate) const WRITER_BYTE: u64 = (1 << 62) + 1021;
 
+/// The byte that guards the trailer (the seal lock, ADR-005 implementation notes): held shared
+/// while the trailer is inspected or verified, exclusively while it is cut off. Next to
+/// `WRITER_BYTE`.
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+pub(crate) const SEAL_BYTE: u64 = (1 << 62) + 1020;
+
 /// The outcome of asking for the coordination lock.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Acquire {
@@ -608,7 +614,7 @@ mod sys {
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
-    use super::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, WRITER_BYTE};
+    use super::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, SEAL_BYTE, WRITER_BYTE};
     use std::fs::{File, OpenOptions};
     use std::path::Path;
     use std::sync::Arc;
@@ -783,11 +789,11 @@ mod tests {
     }
 
     #[test]
-    fn one_file_three_bytes() {
+    fn one_file_four_bytes() {
         let (_dir, path) = scratch();
         let file = Arc::new(open(&path));
         let mut locks = Vec::new();
-        for byte in [COORD_BYTE, READER_BYTE, WRITER_BYTE] {
+        for byte in [COORD_BYTE, READER_BYTE, WRITER_BYTE, SEAL_BYTE] {
             let mut lock = CoordLock::new(Arc::clone(&file), byte);
             assert_eq!(lock.try_exclusive().unwrap(), Acquire::Acquired);
             locks.push(lock);
