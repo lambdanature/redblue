@@ -221,7 +221,7 @@ unsafe fn check_on_open(
     let path = path_of(name).ok_or(ffi::SQLITE_CANTOPEN)?;
     let id = registry::acquire(&path, writable).map_err(|_| ffi::SQLITE_IOERR)?;
     // SAFETY: the caller's guarantee
-    match unsafe { check_shared(sub, options.verify) } {
+    match unsafe { check_shared(sub, options.verify, &path) } {
         Ok(sealed) => Ok(MainState {
             id,
             path,
@@ -242,7 +242,11 @@ unsafe fn check_on_open(
 /// # Safety
 ///
 /// `sub` must be an open file object of the root VFS, holding no lock.
-unsafe fn check_shared(sub: *mut ffi::sqlite3_file, verify: Verify) -> Result<bool, c_int> {
+unsafe fn check_shared(
+    sub: *mut ffi::sqlite3_file,
+    verify: Verify,
+    path: &Path,
+) -> Result<bool, c_int> {
     // SAFETY: the caller's guarantee
     let methods = unsafe { &*(*sub).pMethods };
     let (Some(lock), Some(unlock)) = (methods.xLock, methods.xUnlock) else {
@@ -258,7 +262,7 @@ unsafe fn check_shared(sub: *mut ffi::sqlite3_file, verify: Verify) -> Result<bo
         }
     }
     // SAFETY: the caller's guarantee; sub stays open for the call
-    let result = check(&mut unsafe { InnerFile::new(sub) }, verify);
+    let result = check(&mut unsafe { InnerFile::new(sub) }, verify, path);
     // SAFETY: an open file that holds the SHARED lock taken above
     let rc = unsafe { unlock(sub, ffi::SQLITE_LOCK_NONE) };
     let sealed = result?;
@@ -269,10 +273,20 @@ unsafe fn check_shared(sub: *mut ffi::sqlite3_file, verify: Verify) -> Result<bo
 }
 
 /// Inspects the file's end and applies `verify`, as redblue-redb does: whether the file is
-/// sealed, or the result code it must not be opened with.
-fn check(file: &mut InnerFile, verify: Verify) -> Result<bool, c_int> {
+/// sealed, or the result code it must not be opened with. A seal next to a non-empty `-wal`
+/// file is stale, since a stock SQLite wrote to the `-wal` after the seal was made: its
+/// digest no longer matches what SQLite will read. It is refused under [`Verify::Require`]
+/// and otherwise opened unchecked, with the trailer still hidden (ADR-005 section 4).
+fn check(file: &mut InnerFile, verify: Verify, path: &Path) -> Result<bool, c_int> {
     let io = |_| ffi::SQLITE_IOERR;
     match redblue::inspect_storage(file).map_err(io)? {
+        Inspection::Sealed { .. } if wal_has_frames(path) => {
+            if verify == Verify::Require {
+                Err(ffi::SQLITE_CANTOPEN)
+            } else {
+                Ok(true)
+            }
+        }
         Inspection::Sealed { .. } => {
             if verify != Verify::Skip {
                 match redblue::verify_storage(file).map_err(io)? {
@@ -470,11 +484,18 @@ fn unclean_shutdown(path: &Path) -> bool {
             io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
         ),
     };
-    let wal = match std::fs::metadata(beside("-wal")) {
+    hot_journal || wal_has_frames(path)
+}
+
+/// Whether the `-wal` file beside `path` is non-empty. When that cannot be told (an error
+/// other than not found), it counts as non-empty.
+fn wal_has_frames(path: &Path) -> bool {
+    let mut name = path.as_os_str().to_owned();
+    name.push("-wal");
+    match std::fs::metadata(PathBuf::from(name)) {
         Ok(meta) => meta.len() > 0,
         Err(err) => err.kind() != io::ErrorKind::NotFound,
-    };
-    hot_journal || wal
+    }
 }
 
 /// Calls the wrapped file's method `$method` if its methods' `iVersion` is at least `$version`

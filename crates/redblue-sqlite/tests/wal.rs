@@ -3,8 +3,8 @@
 //! sections 1 and 2).
 
 use redblue::Status;
-use redblue_sqlite::{CloseOutcome, Options, close_outcome, register_as};
-use rusqlite::{Connection, OpenFlags};
+use redblue_sqlite::{CloseOutcome, Options, Verify, close_outcome, register_as};
+use rusqlite::{Connection, ErrorCode, OpenFlags};
 use std::path::{Path, PathBuf};
 
 const ROWS: i64 = 1000;
@@ -146,4 +146,66 @@ fn switch_from_wal_to_delete_reseals() {
     assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
     assert_eq!(header_mode(&path), (1, 1));
     assert_eq!(stock_count(&path), ROWS);
+}
+
+/// A VFS that refuses a file that is not sealed.
+fn require_vfs() -> &'static str {
+    let mut options = Options::default();
+    options.verify = Verify::Require;
+    register_as("rb-wal-require", options).unwrap();
+    "rb-wal-require"
+}
+
+fn open_require(path: &Path) -> rusqlite::Result<Connection> {
+    Connection::open_with_flags_and_vfs(path, OpenFlags::default(), require_vfs())
+}
+
+/// A sealed WAL database with a stock connection that inserted one row and stays open, so the
+/// `-wal` file holds that row and the main file still ends in a stale trailer.
+fn stale_seal_db(dir: &Path) -> (PathBuf, Connection) {
+    let path = make_sealed_wal_db(dir);
+    let stock = Connection::open(&path).unwrap();
+    insert(&stock, "stock");
+    assert!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len() > 0);
+    (path, stock)
+}
+
+#[test]
+fn stale_seal_is_refused_when_required() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stock) = stale_seal_db(dir.path());
+    let err = open_require(&path).unwrap_err();
+    assert_eq!(
+        err.sqlite_error_code(),
+        Some(ErrorCode::CannotOpen),
+        "{err}"
+    );
+    drop(stock);
+}
+
+#[test]
+fn stale_seal_opens_when_if_sealed() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stock) = stale_seal_db(dir.path());
+    let conn = open(&path);
+    assert_eq!(count(&conn), ROWS + 1);
+    // A checkpoint writes the main file while the trailer is still there
+    conn.query_row("PRAGMA wal_checkpoint", [], |_| Ok(()))
+        .unwrap();
+    assert_eq!(integrity(&conn), "ok");
+    drop(conn);
+    drop(stock);
+    assert_eq!(stock_count(&path), ROWS + 1);
+}
+
+#[test]
+fn empty_wal_does_not_make_seal_stale() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_sealed_wal_db(dir.path());
+    let stock = Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    assert_eq!(count(&stock), ROWS);
+    drop(stock);
+    assert_eq!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len(), 0);
+    let conn = open_require(&path).unwrap();
+    assert_eq!(count(&conn), ROWS);
 }
