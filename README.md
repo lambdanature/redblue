@@ -15,8 +15,8 @@ The trailer is called the **LUE**, short for *Lock-Up Epilogue*. A sealed
 redb file is a redb plus a LUE.
 
 > **Status:** early. The `redblue` library, the `redblue` command and the
-> `redblue-redb` backend work; `redblue-redb` is not published yet. The API
-> may still change before 1.0.
+> `redblue-redb` backend work and are on crates.io. The API may still
+> change before 1.0.
 > Design: [#1](https://github.com/lambdanature/redblue/issues/1).
 
 ## Why
@@ -49,6 +49,12 @@ also rewrite the digest.
 The core crate knows nothing about any storage system. Integrations are
 built on it, so users who only need file sealing don't pull in redb or any
 other dependency.
+
+```sh
+cargo add redblue          # the library
+cargo add redblue-redb     # the redb backend
+cargo install redblue-cli  # the redblue command
+```
 
 ## Sealing any file
 
@@ -211,4 +217,4 @@ Michael Wildpaner ([@lambdanature](https://github.com/lambdanature))
 
 ## License
 
-[MIT](LICENSE)
+[MIT](https://github.com/lambdanature/redblue/blob/main/LICENSE)
