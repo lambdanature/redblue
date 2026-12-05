@@ -39,8 +39,8 @@
 //! holds SQLite's `PENDING` or `EXCLUSIVE` lock (while it commits a write, or in an
 //! exclusive transaction) waits the full 5 seconds and then fails.
 //!
-//! Only databases in rollback-journal mode are supported: `PRAGMA journal_mode = WAL` fails,
-//! and the VFS refuses to open WAL files.
+//! WAL mode works too: a write to the `-wal` file removes the seal first, as a write to the
+//! database file does in rollback-journal mode (ADR-005).
 //!
 //! The VFS depends only on `libsqlite3-sys`, so it works with any SQLite wrapper built on it,
 //! not only rusqlite.
@@ -54,6 +54,7 @@ mod options;
 mod registry;
 mod report;
 mod vfs;
+mod wal;
 
 pub use error::Error;
 pub use options::{Options, Verify};

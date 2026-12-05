@@ -8,8 +8,8 @@ use std::sync::{Mutex, PoisonError};
 
 use libsqlite3_sys as ffi;
 
-use crate::file;
 use crate::{Error, Options};
+use crate::{file, wal};
 
 /// The name [`register`] registers the VFS under.
 pub const VFS_NAME: &str = "redblue";
@@ -176,8 +176,8 @@ macro_rules! delegate {
     }};
 }
 
-/// Opens a file: main database files through the shim (WAL files are refused), all other
-/// files straight through the root VFS.
+/// Opens a file: main database and `-wal` files through the shim, all other files straight
+/// through the root VFS.
 unsafe extern "C" fn x_open(
     vfs: *mut ffi::sqlite3_vfs,
     name: ffi::sqlite3_filename,
@@ -186,12 +186,9 @@ unsafe extern "C" fn x_open(
     out_flags: *mut c_int,
 ) -> c_int {
     if flags & ffi::SQLITE_OPEN_WAL != 0 {
-        // Rollback journal only (ADR-004 section 5). The main file already refuses the switch
-        // to WAL (file.rs); this catches any way around it. SQLite expects no methods after a
-        // failed open, so it does not close the file
-        // SAFETY: SQLite passes a file object of szOsFile bytes
-        unsafe { (*file).pMethods = ptr::null() };
-        return ffi::SQLITE_CANTOPEN;
+        // SAFETY: SQLite calls xOpen with the shim's VFS and a file object of szOsFile bytes,
+        // which os_file_size made room for the shim's part and the root's
+        return unsafe { wal::open_wal(root(vfs), name, file, flags, out_flags) };
     }
     if flags & ffi::SQLITE_OPEN_MAIN_DB == 0 {
         // The file object is entirely the root's
