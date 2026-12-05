@@ -14,6 +14,9 @@ categories = ["database", "filesystem"]
 # The version rusqlite 0.43 uses: Cargo allows one libsqlite3-sys per build
 libsqlite3-sys = "0.40"
 
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+libc = "0.2"
+
 [dev-dependencies]
 # Moves to [dependencies] once the shim seals and verifies
 redblue = { path = "../redblue", version = "0.2.1" }
