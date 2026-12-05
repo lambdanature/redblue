@@ -1,6 +1,6 @@
 # ADR-005: WAL mode in redblue-sqlite
 
-**Status:** Proposed
+**Status:** Accepted
 **Date:** 2026-12-05
 **Deciders:** Michael Wildpaner
 **Issue:** [#12](https://github.com/lambdanature/redblue/issues/12)
@@ -42,7 +42,7 @@ no `-wal`, no `-shm`.
   database rebuilds `-shm` and holds SQLite's WAL write lock while doing it,
   even if it only reads. The write lock alone does not mean "someone writes".
 
-## Decision (proposed)
+## Decision
 
 ### 1. Allow WAL mode
 
@@ -174,15 +174,32 @@ open is coarser but predictable, and matches redblue-redb.
    to normal opens and fail on read-only media. To be checked on real
    read-only mounts.
 2. **Windows.** `LockFileEx` on a read-only handle and the test of the
-   writer byte without taking it need checking in CI.
+   writer byte without taking it need checking in CI. Two readers that probe
+   the writer byte at the same moment may see each other's momentary probe
+   and fall back to normal WAL reads. That is safe, but they miss
+   immutability.
+
+## Implementation notes
+
+- `held_elsewhere` (the probe of a lock byte) may only be called on a lock
+  that holds nothing. On Windows an exclusive `LockFileEx` probe conflicts
+  with the handle's own lock and would give a false "held".
+- The reader and writer locks share the coordination handle's private
+  `Arc<File>`, so `CoordLock` gained `on_byte` and `same_open`.
+- The stale-seal test also runs `wal_checkpoint` and `integrity_check`,
+  which cover the checkpoint path while the file is still sealed.
+- After a crash in WAL mode the crashed process has already removed the
+  seal, so a default VFS reports `NotRequested` on the next clean close. Only
+  `seal_on_close` reseals it, as in rollback mode (ADR-004).
+- The old tests that checked WAL is refused were replaced by `tests/wal.rs`.
 
 ## Action Items
 
 1. [x] Spike: stock SQLite in WAL mode (close, crash, read-only directory).
 2. [x] Spike: `SQLITE_IOCAP_IMMUTABLE` through the shim on a read-only
        directory.
-3. [ ] Allow WAL; wrap `-wal` files and unseal before their first write.
-4. [ ] Stale seal next to a non-empty `-wal` (section 4).
-5. [ ] Reader and writer bytes, and immutable read-only connections.
-6. [ ] Close path for WAL files (section 5).
+3. [x] Allow WAL; wrap `-wal` files and unseal before their first write.
+4. [x] Stale seal next to a non-empty `-wal` (section 4).
+5. [x] Reader and writer bytes, and immutable read-only connections.
+6. [x] Close path for WAL files (section 5).
 7. [ ] README and ADR-004 updates; then release `redblue-sqlite` 0.2.0.

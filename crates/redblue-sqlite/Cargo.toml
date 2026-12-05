@@ -1,6 +1,6 @@
 [package]
 name = "redblue-sqlite"
-version = "0.1.0"
+version = "0.2.0"
 description = "A SQLite VFS that keeps SQLite files sealed with a redblue trailer"
 edition.workspace = true
 rust-version = "1.89" # rusqlite 0.43 needs 1.89
