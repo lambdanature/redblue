@@ -164,17 +164,18 @@ pub(crate) fn note_seal_removed(id: &FileId) {
 }
 
 /// What the last connection to close a file may do before the lock is let go.
-#[allow(dead_code)] // seal_removed is read when sealing on close (Task 5)
 pub(crate) struct LastClose<'a> {
     /// Whether a connection removed the seal since the file was last fully closed.
     pub(crate) seal_removed: bool,
+    /// Whether the lock is on a read-only handle: the file could not be opened for writing.
+    /// An exclusive lock on it fails on Unix and works on Windows.
+    pub(crate) read_only: bool,
     lock: Option<&'a mut CoordLock>,
 }
 
 impl LastClose<'_> {
     /// Tries to take the coordination lock exclusively, without waiting: `Busy` while another
     /// process has the file open.
-    #[allow(dead_code)] // called when sealing on close (Task 5)
     pub(crate) fn try_exclusive(&mut self) -> io::Result<Acquire> {
         match self.lock.as_deref_mut() {
             Some(lock) => lock.try_exclusive(),
@@ -207,9 +208,11 @@ pub(crate) fn release(
     }
 
     let seal_removed = entry.seal_removed;
+    let read_only = entry.rw.is_none();
     let mut outcome = {
         let mut last = LastClose {
             seal_removed,
+            read_only,
             lock: entry.active(),
         };
         on_last(&mut last)
@@ -549,7 +552,10 @@ mod tests {
         let again = acquire(&path, true).unwrap();
         assert_eq!(count(&id), 2);
         release_not_last(&again);
-        release(&id, |_| CloseOutcome::SkippedReadOnly);
+        release(&id, |last| {
+            assert!(last.read_only);
+            CloseOutcome::SkippedReadOnly
+        });
         assert_eq!(close_outcome(&path), Some(CloseOutcome::SkippedReadOnly));
     }
 

@@ -24,6 +24,16 @@
 //! # }
 //! ```
 //!
+//! When the last connection in this process closes a database, the VFS seals it again if a
+//! connection removed its seal (or [`Options::seal_on_close`] is on), SQLite shut down cleanly,
+//! the connection could write, and no connection in another process has the file open.
+//! [`close_outcome`] tells what that close did.
+//!
+//! Opening waits for SQLite's `SHARED` lock to check the seal, for up to 5 seconds, then
+//! fails with `SQLITE_BUSY`. So opening a second connection on the same thread while the first
+//! holds SQLite's `PENDING` or `EXCLUSIVE` lock (while it commits a write, or in an
+//! exclusive transaction) waits the full 5 seconds and then fails.
+//!
 //! Only databases in rollback-journal mode are supported: `PRAGMA journal_mode = WAL` fails,
 //! and the VFS refuses to open WAL files.
 //!
