@@ -1,0 +1,44 @@
+//! What closing a database file did.
+
+use std::io;
+use std::path::Path;
+
+/// What the last close of a database file did, as reported by [`close_outcome`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CloseOutcome {
+    /// Other connections in this process still have the file open, or none has closed it yet.
+    StillOpen,
+    /// The file was sealed.
+    Sealed,
+    /// The file was sealed when opened and nothing removed the seal, so it is still valid.
+    StillSealed,
+    /// Nothing asked for a seal: the file was not sealed when opened and sealing on close is
+    /// off.
+    NotRequested,
+    /// SQLite did not shut down cleanly (a hot journal is left beside the file), so the file
+    /// was left unsealed.
+    SkippedUncleanShutdown,
+    /// Connections in other processes had the file open, so the file was left unsealed. Seal
+    /// it later with `redblue seal` once they have closed.
+    SkippedOtherHandlesOpen,
+    /// The last connection was read-only, so it could not write the seal and the file was left
+    /// unsealed.
+    SkippedReadOnly,
+    /// Sealing failed; the file is left unsealed.
+    Failed {
+        /// The kind of the I/O error.
+        kind: io::ErrorKind,
+        /// What went wrong.
+        message: String,
+    },
+}
+
+/// The outcome of the last close of the file at `path` in this process, or
+/// [`CloseOutcome::StillOpen`] while it is open and no connection to it has closed yet.
+///
+/// `None` when no connection in this process has opened the file through the redblue VFS, or
+/// the file cannot be found. Two paths to the same file give the same answer.
+pub fn close_outcome(path: impl AsRef<Path>) -> Option<CloseOutcome> {
+    crate::registry::last_outcome(path.as_ref())
+}

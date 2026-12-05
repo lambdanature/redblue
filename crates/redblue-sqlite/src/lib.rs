@@ -32,9 +32,14 @@
 
 mod error;
 mod file;
+#[allow(dead_code)] // copied whole from redblue-redb, which uses every method
+mod lock;
 mod options;
+mod registry;
+mod report;
 mod vfs;
 
 pub use error::Error;
 pub use options::{Options, Verify};
+pub use report::{CloseOutcome, close_outcome};
 pub use vfs::{VFS_NAME, register, register_as};
