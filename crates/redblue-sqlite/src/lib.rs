@@ -40,7 +40,10 @@
 //! exclusive transaction) waits the full 5 seconds and then fails.
 //!
 //! WAL mode works too: a write to the `-wal` file removes the seal first, as a write to the
-//! database file does in rollback-journal mode (ADR-005).
+//! database file does in rollback-journal mode (ADR-005). A read-only connection to a sealed
+//! WAL file opens immutable (no `-wal` or `-shm`, so it works on read-only media), and
+//! read-write opens wait up to 5 seconds while such connections are open. A file with a
+//! persistent `-wal` is never sealed on close.
 //!
 //! The VFS depends only on `libsqlite3-sys`, so it works with any SQLite wrapper built on it,
 //! not only rusqlite.

@@ -46,7 +46,7 @@ also rewrite the digest.
 | `redblue` | Any file | `seal`, `verify` and `unseal` on a path or an open file |
 | `redblue-cli` | The shell | The `redblue` command, see below |
 | `redblue-redb` | redb databases | A redb `StorageBackend` that hides the seal from redb, removes it when opened for writing and can reseal on close |
-| `redblue-sqlite` | SQLite databases | A SQLite VFS (virtual file system) that hides the seal from SQLite, removes it before the first write and reseals on a clean last close. Rollback journal only |
+| `redblue-sqlite` | SQLite databases | A SQLite VFS (virtual file system) that hides the seal from SQLite, removes it before the first write and reseals on a clean last close. Works in rollback and WAL mode |
 
 The core crate knows nothing about any storage system. Integrations are
 built on it, so users who only need file sealing don't pull in redb or any
@@ -241,8 +241,17 @@ let outcome = redblue_sqlite::close_outcome("data.sqlite");   // Some(CloseOutco
 
 Limits:
 
-- **Rollback journal only.** `PRAGMA journal_mode = WAL` is refused, and so is
-  opening a database that is already in WAL mode.
+- **WAL mode works.** The seal is removed before the first write to the
+  `-wal` file. A sealed file next to a non-empty `-wal` counts as not sealed
+  (the seal is stale).
+- **Read-only opens of sealed WAL files are immutable.** SQLite reads the main
+  file directly and creates no `-wal` or `-shm`, so they work on read-only
+  media. `PRAGMA journal_mode` reports `delete` on such a connection.
+- **Read-write opens can wait.** While a read-only connection to a sealed WAL
+  file is open (in this or another process), a read-write open waits up to
+  5 seconds, then fails with `SQLITE_BUSY`.
+- **Persistent WAL never seals.** With `SQLITE_FCNTL_PERSIST_WAL` the `-wal`
+  file stays after close, so the file is not sealed on close.
 - **Stock SQLite leaves stale seals.** A write through plain SQLite, without
   the VFS, keeps the old trailer or cuts it off. `verify` then says corrupt
   or not sealed although the data is fine.
