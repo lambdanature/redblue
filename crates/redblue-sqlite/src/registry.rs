@@ -11,6 +11,7 @@
 
 use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
 use crate::report::CloseOutcome;
+use redblue::{Inspection, Storage};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -33,7 +34,7 @@ impl FileId {
 
     /// The identity of the file at `path`, without keeping it open. On Unix it is not opened
     /// at all: closing it again would drop SQLite's locks.
-    fn of_path(path: &Path) -> io::Result<Self> {
+    pub(crate) fn of_path(path: &Path) -> io::Result<Self> {
         sys::path_id(path)
     }
 }
@@ -114,7 +115,7 @@ fn is_read_only_refusal(err: &io::Error) -> bool {
 }
 
 /// Registers a connection opening the file at `path` and returns the file's identity, for
-/// [`note_seal_removed`] and [`release`].
+/// [`remove_seal`] and [`release`].
 ///
 /// The first connection in this process takes the coordination lock shared, waiting for a
 /// closing connection elsewhere that is sealing the file. Where byte-range locks are not
@@ -156,11 +157,60 @@ pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
     Ok(id)
 }
 
-/// Records that a connection removed the file's seal, so the last close should seal it again.
-pub(crate) fn note_seal_removed(id: &FileId) {
-    if let Some(entry) = existing(id) {
-        lock(&entry).seal_removed = true;
+/// Removes the seal of registered file `id` if it still has one, through `via`: inspects
+/// its end and, if sealed, cuts the trailer off, syncs, and records that the last close should
+/// seal the file again.
+///
+/// Runs with the file's entry locked. The main file's hook and the `-wal` file's hook both
+/// come through here, so in one process an inspection that saw the seal cannot cut the file
+/// after another hook already removed it and SQLite wrote past the old end.
+pub(crate) fn remove_seal(id: &FileId, via: &mut dyn Storage) -> io::Result<()> {
+    let entry = existing(id).ok_or_else(not_registered)?;
+    let mut entry = lock(&entry);
+    if cut_seal(via)? {
+        entry.seal_removed = true;
     }
+    Ok(())
+}
+
+/// [`remove_seal`] through the entry's read-write coordination handle, for a connection that
+/// writes the file without going through its own handle (the `-wal` file's hook).
+/// `PermissionDenied` if the file could not be opened for writing.
+pub(crate) fn remove_seal_via_handle(id: &FileId) -> io::Result<()> {
+    let entry = existing(id).ok_or_else(not_registered)?;
+    let mut entry = lock(&entry);
+    let entry = &mut *entry;
+    let Some(rw) = entry.rw.as_ref() else {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "the database file has no read-write coordination handle",
+        ));
+    };
+    if cut_seal(&mut rw.file())? {
+        entry.seal_removed = true;
+    }
+    Ok(())
+}
+
+/// Cuts the trailer off `via` and syncs if it is sealed; `Ok(true)` if it was.
+fn cut_seal(via: &mut dyn Storage) -> io::Result<bool> {
+    let inspection = redblue::inspect_storage(via).map_err(|err| match err {
+        redblue::Error::Io(err) => err,
+        err => io::Error::other(err),
+    })?;
+    let Inspection::Sealed { content_len } = inspection else {
+        return Ok(false);
+    };
+    via.set_len(content_len)?;
+    via.sync()?;
+    Ok(true)
+}
+
+fn not_registered() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::NotFound,
+        "the database file is not registered",
+    )
 }
 
 /// What the last connection to close a file may do before the lock is let go.
@@ -362,7 +412,7 @@ mod sys {
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
-    use super::{FileId, acquire, existing, note_seal_removed, release};
+    use super::{FileId, acquire, existing, release, remove_seal, remove_seal_via_handle};
     use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
     use crate::report::{CloseOutcome, close_outcome};
     use std::fs::{File, OpenOptions};
@@ -427,9 +477,12 @@ mod tests {
     #[test]
     fn seal_removed_is_reported_on_last_and_then_cleared() {
         let (_dir, path) = scratch();
+        std::fs::write(&path, b"content").unwrap();
+        redblue::seal(&path).unwrap();
         let a = acquire(&path, true).unwrap();
         let b = acquire(&path, true).unwrap();
-        note_seal_removed(&b);
+        remove_seal_via_handle(&b).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"content");
         release_not_last(&b);
         release(&a, |last| {
             assert!(last.seal_removed);
@@ -439,6 +492,21 @@ mod tests {
         release(&c, |last| {
             assert!(!last.seal_removed);
             CloseOutcome::StillSealed
+        });
+    }
+
+    #[test]
+    fn remove_seal_of_unsealed_file_changes_nothing() {
+        let (_dir, path) = scratch();
+        std::fs::write(&path, b"content").unwrap();
+        let id = acquire(&path, true).unwrap();
+        let file = File::open(&path).unwrap();
+        remove_seal(&id, &mut &file).unwrap();
+        remove_seal_via_handle(&id).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"content");
+        release(&id, |last| {
+            assert!(!last.seal_removed);
+            CloseOutcome::NotRequested
         });
     }
 
@@ -544,6 +612,10 @@ mod tests {
             return; // running as root: nothing is read-only
         }
         let id = acquire(&path, true).unwrap();
+        assert_eq!(
+            remove_seal_via_handle(&id).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
         {
             let entry = existing(&id).unwrap();
             let entry = entry.lock().unwrap();

@@ -4,10 +4,11 @@
 //!
 //! Layout as in SQLite's `ext/misc/cksumvfs.c`: SQLite allocates `szOsFile` bytes per file;
 //! the [`ShimFile`] comes first and the wrapped VFS's own file object follows at
-//! [`WRAPPED_OFFSET`]. Files other than main databases are opened by the wrapped VFS
-//! directly into the whole allocation and never see these methods.
+//! [`WRAPPED_OFFSET`]. `-wal` files are laid out the same way, with a
+//! [`WalFile`](crate::wal::WalFile) first (see `wal.rs`). Other files are opened by the
+//! wrapped VFS directly into the whole allocation and never see these methods.
 
-use std::ffi::{CStr, c_char, c_int, c_void};
+use std::ffi::{CStr, c_int, c_void};
 use std::fs::File;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
@@ -52,9 +53,14 @@ struct MainState {
     seen_unsealed: bool,
 }
 
-/// Where the wrapped file object starts, rounded up so it is aligned for any field the
-/// wrapped VFS may put in it.
-const WRAPPED_OFFSET: usize = size_of::<ShimFile>().next_multiple_of(align_of::<u64>());
+/// Where the wrapped file object starts, after the larger of the shim's two file structs,
+/// rounded up so it is aligned for any field the wrapped VFS may put in it.
+const WRAPPED_OFFSET: usize = {
+    let main = size_of::<ShimFile>();
+    let wal = size_of::<crate::wal::WalFile>();
+    if main > wal { main } else { wal }
+}
+.next_multiple_of(align_of::<u64>());
 
 /// The `szOsFile` of a shim wrapping a VFS whose own is `root_size`.
 pub(crate) fn os_file_size(root_size: c_int) -> usize {
@@ -66,7 +72,7 @@ pub(crate) fn os_file_size(root_size: c_int) -> usize {
 /// # Safety
 ///
 /// `file` must be a file object of the shim's `szOsFile` bytes.
-unsafe fn wrapped(file: *mut ffi::sqlite3_file) -> *mut ffi::sqlite3_file {
+pub(crate) unsafe fn wrapped(file: *mut ffi::sqlite3_file) -> *mut ffi::sqlite3_file {
     // SAFETY: os_file_size made the allocation WRAPPED_OFFSET bytes longer than the root's
     // file object, so the offset stays inside it
     unsafe { file.cast::<u8>().add(WRAPPED_OFFSET).cast() }
@@ -186,7 +192,7 @@ pub(crate) unsafe fn open_main(
 }
 
 /// The path of a main database file, from the name SQLite gives `xOpen`.
-fn path_of(name: &CStr) -> Option<PathBuf> {
+pub(crate) fn path_of(name: &CStr) -> Option<PathBuf> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;
@@ -307,15 +313,8 @@ unsafe fn remove_seal_before_write(file: *mut ffi::sqlite3_file, failed: c_int) 
     }
     // SAFETY: the shim's methods are installed only while the wrapped file is open
     let mut inner = unsafe { InnerFile::new(wrapped(file)) };
-    match redblue::inspect_storage(&mut inner) {
-        Ok(Inspection::Sealed { content_len }) => {
-            if inner.set_len(content_len).is_err() || inner.sync().is_err() {
-                return failed;
-            }
-            registry::note_seal_removed(&state.id);
-        }
-        Ok(_) => {}
-        Err(_) => return failed,
+    if registry::remove_seal(&state.id, &mut inner).is_err() {
+        return failed;
     }
     state.seen_unsealed = true;
     ffi::SQLITE_OK
@@ -479,12 +478,12 @@ fn unclean_shutdown(path: &Path) -> bool {
 }
 
 /// Calls the wrapped file's method `$method` if its methods' `iVersion` is at least `$version`
-/// and it has one, else evaluates `$missing`.
+/// and it has one, else evaluates `$missing`. For main and `-wal` files alike.
 macro_rules! delegate {
     ($file:expr, $version:expr, $method:ident, $missing:expr $(, $arg:expr)*) => {{
         // SAFETY: SQLite calls these methods only on files the shim opened, which are of the
         // shim's szOsFile bytes
-        let sub = unsafe { wrapped($file) };
+        let sub = unsafe { $crate::file::wrapped($file) };
         // SAFETY: the shim's methods are only installed when the wrapped file has methods
         let methods = unsafe { &*(*sub).pMethods };
         if methods.iVersion < $version {
@@ -498,6 +497,8 @@ macro_rules! delegate {
         }
     }};
 }
+
+pub(crate) use delegate;
 
 unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
     // SAFETY: SQLite closes a file once, with no other call on it running
@@ -616,48 +617,7 @@ unsafe extern "C" fn x_file_control(
     op: c_int,
     arg: *mut c_void,
 ) -> c_int {
-    // SAFETY: for SQLITE_FCNTL_PRAGMA, SQLite passes an array of three C strings
-    if op == ffi::SQLITE_FCNTL_PRAGMA && unsafe { is_switch_to_wal(arg.cast()) } {
-        return refuse_wal(arg.cast());
-    }
     delegate!(file, 1, xFileControl, ffi::SQLITE_NOTFOUND, op, arg)
-}
-
-/// The message a refused switch to WAL mode fails with.
-const WAL_REFUSED: &CStr = c"redblue-sqlite supports only rollback journal modes, not WAL";
-
-/// Whether the pragma in `args` (an `SQLITE_FCNTL_PRAGMA` argument: result slot, name,
-/// value or null) sets `journal_mode` to WAL. SQLite has already stripped the schema and
-/// dequoted the value.
-///
-/// Refusing the pragma itself matters: once SQLite has switched, it has written WAL mode into
-/// the header, and the shim's refusal to open the `-wal` file would come too late
-/// (ADR-004 section 5).
-///
-/// # Safety
-///
-/// `args` must point to the three entries SQLite passes with `SQLITE_FCNTL_PRAGMA`.
-unsafe fn is_switch_to_wal(args: *mut *mut c_char) -> bool {
-    // SAFETY: the caller's guarantee; name is never null, value is null for a query
-    let (name, value) = unsafe { (*args.add(1), *args.add(2)) };
-    if name.is_null() || value.is_null() {
-        return false;
-    }
-    // SAFETY: both are NUL-terminated strings owned by SQLite for the call
-    let (name, value) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(value)) };
-    name.to_bytes().eq_ignore_ascii_case(b"journal_mode")
-        && value.to_bytes().eq_ignore_ascii_case(b"wal")
-}
-
-/// Fails the pragma in `args` with [`WAL_REFUSED`], as `SQLITE_FCNTL_PRAGMA` documents: an
-/// error code, and the message in the result slot, allocated by SQLite.
-fn refuse_wal(args: *mut *mut c_char) -> c_int {
-    // SAFETY: "%s" with one C string argument; SQLite frees the result with sqlite3_free
-    let message = unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), WAL_REFUSED.as_ptr()) };
-    // SAFETY: args comes from SQLITE_FCNTL_PRAGMA, whose first entry is the result slot,
-    // null on entry
-    unsafe { *args = message };
-    ffi::SQLITE_ERROR
 }
 
 unsafe extern "C" fn x_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
