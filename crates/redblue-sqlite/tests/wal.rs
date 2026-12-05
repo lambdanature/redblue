@@ -5,7 +5,9 @@
 use redblue::Status;
 use redblue_sqlite::{CloseOutcome, Options, Verify, close_outcome, register_as};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 
 const ROWS: i64 = 1000;
 
@@ -208,4 +210,106 @@ fn empty_wal_does_not_make_seal_stale() {
     assert_eq!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len(), 0);
     let conn = open_require(&path).unwrap();
     assert_eq!(count(&conn), ROWS);
+}
+
+/// Set in a child process to the database it opens.
+const CHILD_ENV: &str = "REDBLUE_SQLITE_WAL_CHILD";
+/// What the holding child prints once it has written.
+const READY: &str = "child: wrote";
+
+/// `seal_on_close` on.
+fn soc_vfs() -> &'static str {
+    let mut options = Options::default();
+    options.seal_on_close = true;
+    register_as("rb-wal-soc", options).unwrap();
+    "rb-wal-soc"
+}
+
+/// Runs this test binary's test `name` as a child with `CHILD_ENV` set to `path`.
+fn child(name: &str, path: &Path) -> Command {
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--exact", name, "--nocapture", "--test-threads=1"])
+        .env(CHILD_ENV, path);
+    command
+}
+
+/// The child of `wal_left_by_other_process_reports_other_handles`: writes through a
+/// read-write VFS connection, so the `-wal` file is non-empty, and keeps it open until its
+/// stdin closes. Does nothing unless run as a child.
+#[test]
+fn wal_holding_child() {
+    let Some(path) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let conn = open(Path::new(&path));
+    insert(&conn, "from the child");
+    println!("{READY}");
+    std::io::stdout().flush().unwrap();
+    let mut rest = String::new();
+    while std::io::stdin().read_line(&mut rest).unwrap() > 0 {}
+    drop(conn);
+}
+
+#[test]
+fn wal_left_by_other_process_reports_other_handles() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_sealed_wal_db(dir.path());
+    let mut holder = child("wal_holding_child", &path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut lines = BufReader::new(holder.stdout.take().unwrap()).lines();
+    assert!(
+        // libtest prints the test's name on the same line
+        lines.any(|line| line.unwrap().ends_with(READY)),
+        "the child never wrote"
+    );
+    assert!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len() > 0);
+
+    let conn = Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), soc_vfs()).unwrap();
+    insert(&conn, "from the parent");
+    drop(conn);
+    assert_eq!(
+        close_outcome(&path),
+        Some(CloseOutcome::SkippedOtherHandlesOpen)
+    );
+    assert_eq!(redblue::verify(&path).unwrap(), Status::NotSealed);
+
+    drop(holder.stdin.take());
+    assert!(holder.wait().unwrap().success());
+}
+
+/// The child of `crash_in_wal_mode_then_clean_close_reseals`: writes in WAL mode and exits
+/// without closing. Does nothing unless run as a child.
+#[test]
+fn wal_crash_child() {
+    let Some(path) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let conn = open(Path::new(&path));
+    insert(&conn, "from the crashed child");
+    std::process::exit(0);
+}
+
+#[test]
+fn crash_in_wal_mode_then_clean_close_reseals() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_sealed_wal_db(dir.path());
+    let out = child("wal_crash_child", &path).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len() > 0);
+
+    // No connection in this process removes a seal, so `seal_on_close` asks for the reseal
+    let conn = Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), soc_vfs()).unwrap();
+    assert_eq!(count(&conn), ROWS + 1);
+    drop(conn);
+    assert_eq!(close_outcome(&path), Some(CloseOutcome::Sealed));
+    assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+    assert!(!sibling(&path, "-wal").exists());
 }

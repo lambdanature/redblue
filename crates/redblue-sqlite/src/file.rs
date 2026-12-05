@@ -422,7 +422,10 @@ unsafe fn seal_on_last_close(
         Ok(false) => return CloseOutcome::NotRequested,
         Err(err) => return failed(err.into()),
     }
-    if unclean_shutdown(&state.path) {
+    // Only a hot rollback journal is checked before any lock: a `-wal` file may belong to
+    // another open connection, which is reported as such below. The WAL is checked under
+    // SQLite's EXCLUSIVE lock, in `seal_exclusive`.
+    if hot_journal(&state.path) {
         return CloseOutcome::SkippedUncleanShutdown;
     }
     // A read-only coordination handle means this process could not open the file for writing
@@ -526,25 +529,29 @@ fn is_sqlite_database(file: &mut InnerFile) -> io::Result<bool> {
 const JOURNAL_MAGIC: [u8; 8] = [0xd9, 0xd5, 0x05, 0xf9, 0x20, 0xa1, 0x63, 0xd7];
 
 /// Whether SQLite left the file mid-transaction: a hot rollback journal or a non-empty `-wal`
-/// file beside it. When that cannot be told, it is taken as unclean, so the file stays
-/// unsealed. These are other files than the database, so opening and closing them does not
-/// touch SQLite's locks on it (the locking trap in ADR-004).
+/// file beside it. Only meaningful under SQLite's EXCLUSIVE lock, as a `-wal` file is
+/// normal while another connection has the database open.
 fn unclean_shutdown(path: &Path) -> bool {
+    hot_journal(path) || wal_has_frames(path)
+}
+
+/// Whether a hot rollback journal sits beside `path`. When that cannot be told, it is taken
+/// as hot, so the file stays unsealed. These are other files than the database, so opening
+/// and closing them does not touch SQLite's locks on it (the locking trap in ADR-004).
+fn hot_journal(path: &Path) -> bool {
     let beside = |suffix: &str| {
         let mut name = path.as_os_str().to_owned();
         name.push(suffix);
         PathBuf::from(name)
     };
     let mut head = [0; JOURNAL_MAGIC.len()];
-    let hot_journal = match File::open(beside("-journal")).and_then(|mut f| f.read_exact(&mut head))
-    {
+    match File::open(beside("-journal")).and_then(|mut f| f.read_exact(&mut head)) {
         Ok(()) => head == JOURNAL_MAGIC,
         Err(err) => !matches!(
             err.kind(),
             io::ErrorKind::NotFound | io::ErrorKind::UnexpectedEof
         ),
-    };
-    hot_journal || wal_has_frames(path)
+    }
 }
 
 /// Whether the `-wal` file beside `path` is non-empty. When that cannot be told (an error
