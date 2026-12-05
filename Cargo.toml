@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/redblue", "crates/redblue-cli"]
+members = ["crates/redblue", "crates/redblue-cli", "crates/redblue-redb"]
 resolver = "3"
 
 [workspace.package]

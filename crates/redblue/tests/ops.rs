@@ -1,4 +1,4 @@
-use redblue::{Error, Status};
+use redblue::{Error, Inspection, Status};
 use std::io::Write;
 
 fn sealed_bytes(content: &[u8]) -> Vec<u8> {
@@ -231,4 +231,45 @@ fn seal_refuses_non_regular_file() {
 fn verify_directory_is_io_error() {
     let dir = tempfile::tempdir().unwrap();
     assert!(matches!(redblue::verify(dir.path()), Err(Error::Io(_))));
+}
+
+fn inspect_bytes(bytes: &[u8]) -> Inspection {
+    redblue::inspect_file(temp_with(bytes).as_file()).unwrap()
+}
+
+#[test]
+fn inspect_sealed_reports_content_len() {
+    assert_eq!(
+        inspect_bytes(&sealed_bytes(b"hello")),
+        Inspection::Sealed { content_len: 5 }
+    );
+}
+
+#[test]
+fn inspect_corrupt_is_still_sealed() {
+    let mut b = sealed_bytes(b"hello");
+    b[1] ^= 1;
+    assert_eq!(inspect_bytes(&b), Inspection::Sealed { content_len: 5 });
+}
+
+#[test]
+fn inspect_damaged() {
+    let mut b = sealed_bytes(b"hello");
+    let n = b.len();
+    b[n - 1] ^= 1;
+    assert_eq!(inspect_bytes(&b), Inspection::DamagedSeal);
+}
+
+#[test]
+fn inspect_unsupported() {
+    let mut b = sealed_bytes(b"hello");
+    for x in &mut b[5..21] {
+        *x ^= 0xff;
+    }
+    assert_eq!(inspect_bytes(&b), Inspection::UnsupportedVersion);
+}
+
+#[test]
+fn inspect_plain() {
+    assert_eq!(inspect_bytes(b"just some bytes"), Inspection::NotSealed);
 }

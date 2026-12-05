@@ -57,6 +57,37 @@ pub fn verify_file(file: &File) -> Result<Status, Error> {
     })
 }
 
+/// What the end of a file holds, found without hashing anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Inspection {
+    /// A trailer of a known version is there. Its digest is not checked, so
+    /// the file may still be corrupt. `content_len` is the file's length
+    /// without the trailer.
+    Sealed { content_len: u64 },
+    /// The trailer is partly there: probably a seal that was itself damaged.
+    DamagedSeal,
+    /// Sealed by a newer version of redblue that this one cannot read.
+    UnsupportedVersion,
+    /// No seal.
+    NotSealed,
+}
+
+/// Looks at the end of an open file only and reports what is there. Cheap:
+/// reads at most one trailer's worth of bytes and never hashes. Use
+/// [`verify_file`] to check the digest. Does not change the file.
+pub fn inspect_file(file: &File) -> Result<Inspection, Error> {
+    let (len, tail) = read_tail(file)?;
+    Ok(match classify(&tail) {
+        Tail::Sealed(v) => Inspection::Sealed {
+            content_len: len - v.len as u64,
+        },
+        Tail::DamagedSeal => Inspection::DamagedSeal,
+        Tail::UnsupportedVersion => Inspection::UnsupportedVersion,
+        Tail::NotSealed => Inspection::NotSealed,
+    })
+}
+
 /// Checks the seal of the file at `path`. Opens it read-only.
 pub fn verify(path: impl AsRef<Path>) -> Result<Status, Error> {
     let path = path.as_ref();

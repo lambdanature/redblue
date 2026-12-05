@@ -7,7 +7,9 @@ mod ops;
 
 pub use error::Error;
 pub use format::{FINGERPRINT_UUID, LUE_V1_LEN, SCHEMA_UUID_V1};
-pub use ops::{seal, seal_file, unseal, unseal_file, verify, verify_file};
+pub use ops::{
+    Inspection, inspect_file, seal, seal_file, unseal, unseal_file, verify, verify_file,
+};
 
 /// What checking a file's seal found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

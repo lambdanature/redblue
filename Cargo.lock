@@ -251,8 +251,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
 
 [[package]]
+name = "redb"
+version = "5.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ef6032b210f6fbd634cb44e40f960d25b7b48f93f7e6a7d4b4e30692f5c7717c"
+dependencies = [
+ "libc",
+]
+
+[[package]]
 name = "redblue"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "blake3",
  "tempfile",
@@ -264,6 +273,16 @@ version = "0.1.0"
 dependencies = [
  "clap",
  "libc",
+ "redblue",
+ "tempfile",
+]
+
+[[package]]
+name = "redblue-redb"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "redb",
  "redblue",
  "tempfile",
 ]

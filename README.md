@@ -9,13 +9,14 @@ sealed, using nothing but the file.
 
 On top of that, redblue offers crates for specific storage systems. They
 keep the seal in step with the files the storage system writes. The first
-one we're planning is for [redb](https://github.com/cberner/redb).
+one is for [redb](https://github.com/cberner/redb).
 
 The trailer is called the **LUE**, short for *Lock-Up Epilogue*. A sealed
 redb file is a redb plus a LUE.
 
-> **Status:** early. The `redblue` library and the `redblue` command work;
-> `redblue-redb` is not written yet. The API may still change before 1.0.
+> **Status:** early. The `redblue` library, the `redblue` command and the
+> `redblue-redb` backend work; `redblue-redb` is not published yet. The API
+> may still change before 1.0.
 > Design: [#1](https://github.com/lambdanature/redblue/issues/1).
 
 ## Why
@@ -43,7 +44,7 @@ also rewrite the digest.
 | --- | --- | --- |
 | `redblue` | Any file | `seal`, `verify` and `unseal` on a path or an open file |
 | `redblue-cli` | The shell | The `redblue` command, see below |
-| `redblue-redb` (planned) | redb databases | A redb `StorageBackend` that hides the seal from redb, drops it on write and can reseal on close |
+| `redblue-redb` | redb databases | A redb `StorageBackend` that hides the seal from redb, removes it when opened for writing and can reseal on close |
 
 The core crate knows nothing about any storage system. Integrations are
 built on it, so users who only need file sealing don't pull in redb or any
@@ -73,6 +74,9 @@ match redblue::verify("backup.tar")? {
     is one this redblue doesn't know. Sealed by a newer redblue.
   - **not sealed:** anything else.
 - **Unseal:** cut off the last 64 bytes.
+- **Inspect:** `redblue::inspect_file(&file)` reads only the end of the file
+  and says whether it is sealed, and how long the content is, without
+  hashing. A sealed result does not mean the digest is valid.
 
 Without an integration, nothing removes the seal when another program
 changes the file, so unseal before you edit. Programs that read a sealed
@@ -135,7 +139,7 @@ head -c -48 data.redb | b3sum --no-names            # computed digest
 tail -c 48 data.redb | head -c 32 | xxd -p -c 32    # stored digest
 ```
 
-## redb integration (planned)
+## redb integration
 
 The `redblue-redb` crate sits between redb and the file as a `StorageBackend`,
 passed to `Builder::create_with_backend`. redb never sees the trailer.
@@ -144,33 +148,51 @@ There is no fork of redb and no change to its file format.
 - **Reading:** the backend reports the file's length without the trailer,
   so redb sees exactly the bytes it wrote. A read-only backend never writes,
   so the seal stays in place.
-- **Writing:** on the first write to a sealed file, the backend cuts off the
-  trailer, then passes the write on. If the process crashes in between, the
-  file is left unsealed and unchanged.
-- **Sealing:** either an explicit call, or automatically on close when
-  turned on. It only seals after a clean shutdown, holding redb's lock.
-- **Verifying on open:** optional, because it reads the whole file. You can
-  skip it, check the seal if there is one, or require a valid seal.
+- **Writing:** a writable backend cuts off the trailer when it is created,
+  before redb sees the file. If the process crashes after that, the file is
+  left unsealed, never with an old seal.
+- **Sealing:** either an explicit call, or automatically on close. A file
+  that was sealed when opened is always sealed again on close; other files
+  only when turned on. It only seals after a clean shutdown, and only when
+  no other redblue-redb handle has the file open: every handle holds a
+  shared lock on one byte of the file, and sealing needs it exclusively.
+- **Verifying on open:** by default a sealed file is checked before it
+  opens, so a writable open never re-seals content that rotted while
+  sealed. You can also skip the check, which saves reading the whole file,
+  or require a valid seal.
 
 ```rust
+use redblue_redb::{CloseOutcome, Options, SealedBackend, Verify};
+
 // Write, then seal explicitly.
-let backend = Backend::writable(file, Options::default());
+let (backend, _report) = SealedBackend::writable("data.redb", Options::default())?;
+let db = redb::Builder::new().create_with_backend(backend)?;
+// ... write transactions ...
+db.close()?;
+redblue_redb::seal("data.redb")?;   // refuses a database that needs repair or is open
+
+// Or seal automatically on every clean close.
+let mut options = Options::default();
+options.seal_on_close = true;
+let (backend, report) = SealedBackend::writable("data.redb", options)?;
 let db = redb::Builder::new().create_with_backend(backend)?;
 // ... write transactions ...
 drop(db);
-seal("data.redb")?;
-
-// Or seal automatically on every clean close.
-let opts = Options { seal_on_close: true, ..Options::default() };
+assert_eq!(report.outcome(), CloseOutcome::Sealed);   // or why it was skipped
 
 // Read an archive, requiring a valid seal.
-let backend = Backend::read_only(file, Verify::RequireSeal)?;
+let mut options = Options::default();
+options.verify = Verify::Require;
+let (backend, _report) = SealedBackend::read_only("data.redb", options)?;
 let db = redb::Builder::new().open_read_only_with_backend(backend)?;
 ```
 
-Plain redb can't open a sealed file, because the extra bytes don't match
-the length recorded in its header. Open it through the backend, or unseal
-it first:
+Plain redb refuses to open a sealed file for writing, and refuses
+read-only opens in its default `ExclusiveWriter` mode, because the extra
+bytes don't fit its file layout. (Read-only opens in `SingleWriter` or
+`MultiWriter` mode do work, but nothing then stops a redblue-redb writer
+from changing the trailer underneath.) Open it through the backend, or
+unseal it first:
 
 ```rust
 redblue::unseal("data.redb")?;                 // returns the exact file redb wrote
