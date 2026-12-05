@@ -254,7 +254,8 @@ Limits:
   file stays after close, so the file is not sealed on close.
 - **Stock SQLite leaves stale seals.** A write through plain SQLite, without
   the VFS, keeps the old trailer or cuts it off. `verify` then says corrupt
-  or not sealed although the data is fine.
+  or not sealed although the data is fine. `Verify::Require` then refuses to
+  open the file (`SQLITE_CANTOPEN`).
 - **Connections outside the VFS are not seen.** Only connections opened
   through `redblue` count when deciding whether the file is in use.
 - **One file handle per database file** stays open until the process exits.

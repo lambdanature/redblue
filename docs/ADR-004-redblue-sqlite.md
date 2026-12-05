@@ -144,6 +144,8 @@ bytes 18 and 19 are 1). A writable open of a WAL database fails with a
 clear error. Read-only opens of WAL databases work if the user opts into
 `immutable`. WAL support is a later step (open question 1).
 
+Superseded by [ADR-005](ADR-005-redblue-sqlite-wal.md): WAL mode is supported from redblue-sqlite 0.2.0.
+
 ### 6. Coordinating connections
 
 The shim needs to know, at close, that no other connection, in this
@@ -250,7 +252,7 @@ What changed from the decision above while building it:
   `EXCLUSIVE`, which also keeps stock-SQLite writers out while hashing.
 - `PRAGMA journal_mode=WAL` is refused in `xFileControl`. Switching first
   and failing later left the file unopenable. The refusal to open a `-wal`
-  file stays as a backstop.
+  file stays as a backstop. Superseded by [ADR-005](ADR-005-redblue-sqlite-wal.md): WAL mode is supported from redblue-sqlite 0.2.0.
 - Section 6's "Read-only first" bullet is replaced (see above): the
   coordination handle is read-write when possible.
 - New outcomes `StillSealed` and `SkippedReadOnly`. `close_outcome(path)`
@@ -272,4 +274,4 @@ What changed from the decision above while building it:
        `stock_redb_extra_bytes.rs`.
 4. [x] Implement the shim for rollback-journal databases, test-first, with
        CI on Linux, macOS and Windows.
-5. [ ] WAL mode (open question 1).
+5. [x] WAL mode (open question 1). Done in ADR-005.
