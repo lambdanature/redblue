@@ -110,6 +110,6 @@ changelogs, and publishes when they are merged.
 ## Action items
 
 1. [x] Add the metadata, drop `publish = false`, update the README status.
-2. [ ] `cargo publish --workspace --dry-run` passes.
+2. [x] `cargo publish --workspace --dry-run` passes.
 3. [ ] Owner publishes by hand and pushes the three tags.
 4. [ ] CI publishing (#9).
