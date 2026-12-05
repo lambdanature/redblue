@@ -1,27 +1,39 @@
-//! BLAKE3 over a prefix of a file.
+//! BLAKE3 over a prefix of a storage.
 
-use std::fs::File;
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io;
 
-/// Feeds the first `n` bytes of `file` into `hasher`. Fails with
-/// `UnexpectedEof` if the file holds fewer than `n` bytes.
-pub(crate) fn hash_prefix_into(file: &File, n: u64, hasher: &mut blake3::Hasher) -> io::Result<()> {
-    let mut f = file;
-    f.seek(SeekFrom::Start(0))?;
-    let copied = io::copy(&mut f.take(n), hasher)?;
-    if copied < n {
+use crate::Storage;
+
+const CHUNK: usize = 64 * 1024;
+
+/// Feeds the first `n` bytes of `s` into `hasher`, 64 KiB at a time. Fails
+/// with `UnexpectedEof` if the storage holds fewer than `n` bytes.
+pub(crate) fn hash_prefix_into<S: Storage + ?Sized>(
+    s: &mut S,
+    n: u64,
+    hasher: &mut blake3::Hasher,
+) -> io::Result<()> {
+    if s.len()? < n {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "file is shorter than expected",
         ));
     }
+    let mut buf = vec![0u8; CHUNK];
+    let mut offset = 0u64;
+    while offset < n {
+        let k = (n - offset).min(CHUNK as u64) as usize;
+        s.read_exact_at(&mut buf[..k], offset)?;
+        hasher.update(&buf[..k]);
+        offset += k as u64;
+    }
     Ok(())
 }
 
-/// BLAKE3 digest of the first `n` bytes of `file`.
-pub(crate) fn hash_prefix(file: &File, n: u64) -> io::Result<[u8; 32]> {
+/// BLAKE3 digest of the first `n` bytes of `s`.
+pub(crate) fn hash_prefix<S: Storage + ?Sized>(s: &mut S, n: u64) -> io::Result<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
-    hash_prefix_into(file, n, &mut hasher)?;
+    hash_prefix_into(s, n, &mut hasher)?;
     Ok(*hasher.finalize().as_bytes())
 }
 
@@ -42,7 +54,7 @@ mod tests {
     fn hash_prefix_past_end_is_unexpected_eof() {
         let (_t, f) = file_with(&[1u8; 10]);
         assert_eq!(
-            hash_prefix(&f, 11).unwrap_err().kind(),
+            hash_prefix(&mut &f, 11).unwrap_err().kind(),
             io::ErrorKind::UnexpectedEof
         );
     }
@@ -52,7 +64,7 @@ mod tests {
         let bytes: Vec<u8> = (0..10).collect();
         let (_t, f) = file_with(&bytes);
         assert_eq!(
-            &hash_prefix(&f, 7).unwrap(),
+            &hash_prefix(&mut &f, 7).unwrap(),
             blake3::hash(&bytes[..7]).as_bytes()
         );
     }
