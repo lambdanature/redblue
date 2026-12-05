@@ -8,7 +8,8 @@ mod ops;
 pub use error::Error;
 pub use format::{FINGERPRINT_UUID, LUE_V1_LEN, SCHEMA_UUID_V1};
 pub use ops::{
-    Inspection, inspect_file, seal, seal_file, unseal, unseal_file, verify, verify_file,
+    Inspection, Storage, inspect_file, inspect_storage, seal, seal_file, seal_storage, unseal,
+    unseal_file, unseal_storage, verify, verify_file, verify_storage,
 };
 
 /// What checking a file's seal found.
