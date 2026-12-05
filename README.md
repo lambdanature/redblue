@@ -15,10 +15,9 @@ ones are for [redb](https://github.com/cberner/redb) and
 The trailer is called the **LUE**, short for *Lock-Up Epilogue*. A sealed
 redb file is a redb plus a LUE.
 
-> **Status:** early. The `redblue` library, the `redblue` command and the
-> `redblue-redb` backend work and are on crates.io. `redblue-sqlite` works
-> but is not published yet. The API may still
-> change before 1.0.
+> **Status:** early. The `redblue` library, the `redblue` command, the
+> `redblue-redb` backend and the `redblue-sqlite` VFS work and are on
+> crates.io. The API may still change before 1.0.
 > Design: [#1](https://github.com/lambdanature/redblue/issues/1).
 
 ## Why
@@ -56,7 +55,7 @@ other dependency.
 ```sh
 cargo add redblue          # the library
 cargo add redblue-redb     # the redb backend
-cargo add redblue-sqlite   # the SQLite VFS (not published yet)
+cargo add redblue-sqlite   # the SQLite VFS
 cargo install redblue-cli  # the redblue command
 ```
 
