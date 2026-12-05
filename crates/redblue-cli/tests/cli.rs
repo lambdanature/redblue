@@ -194,15 +194,33 @@ fn help_exits_0_and_lists_exit_codes() {
 #[cfg(unix)]
 #[test]
 fn failed_seal_leaves_file_unchanged() {
-    // 1000 bytes of content, a file size limit of 1024 bytes (2 blocks of 512):
-    // the 64-byte trailer can only be written partly.
+    use std::os::unix::process::CommandExt;
+
+    // 1000 bytes of content, a file size limit of 1024 bytes: the 64-byte
+    // trailer can only be written partly. The limit is set in bytes with
+    // setrlimit rather than with the shell's `ulimit -f`, whose block size
+    // differs between shells (512 bytes for dash, 1024 for macOS /bin/sh).
     let f = temp_with(&[9u8; 1000]);
-    let o = Command::new("/bin/sh")
-        .args(["-c", "trap '' XFSZ; ulimit -f 2; exec \"$0\" seal \"$1\""])
-        .arg(env!("CARGO_BIN_EXE_redblue"))
-        .arg(f.path())
-        .output()
-        .unwrap();
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_redblue"));
+    cmd.arg("seal").arg(f.path());
+    // SAFETY: setrlimit and signal are async-signal-safe, so they may run
+    // between fork and exec.
+    unsafe {
+        cmd.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 1024,
+                rlim_max: 1024,
+            };
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            // Ignore SIGXFSZ so the oversized write fails with EFBIG
+            // instead of killing the process.
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let o = cmd.output().unwrap();
     assert_eq!(code(&o), 3, "stderr: {}", stderr(&o));
     assert_eq!(fs::read(f.path()).unwrap(), vec![9u8; 1000]);
 }
