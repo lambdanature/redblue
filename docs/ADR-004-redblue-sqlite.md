@@ -222,7 +222,7 @@ The same VFS, built as a loadable extension that any language could use.
 
 1. **WAL mode.** Sealing needs the WAL copied back into the main file
    (a checkpoint) and the WAL file gone. Readers in WAL mode also write
-   the `-shm` file. Worth a separate ADR once rollback mode works.
+   the `-shm` file. Decided in [ADR-005](ADR-005-redblue-sqlite-wal.md).
 2. **Windows.** SQLite's Windows VFS uses `LockFileEx`, whose locks are
    enforced (ADR-002's Windows run hit this). Going through the wrapped
    handle should avoid it; to be confirmed in CI.
