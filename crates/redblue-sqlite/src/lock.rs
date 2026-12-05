@@ -16,11 +16,20 @@
 
 use std::fs::File;
 use std::io;
+use std::sync::Arc;
 
 /// The last byte of redb's \`BACKEND_LOCK_RANGE\` (\`LOCK_BASE + 896 .. LOCK_BASE + 1024\`), clear
 /// of the byte \`FileBackend\` uses for its Windows queries (\`LOCK_BASE + 897\`).
 #[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 pub(crate) const COORD_BYTE: u64 = (1 << 62) + 1023;
+
+/// The byte WAL readers hold shared, next to `COORD_BYTE` in redb's backend lock range.
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+pub(crate) const READER_BYTE: u64 = (1 << 62) + 1022;
+
+/// The byte the WAL writer holds, next to `READER_BYTE`.
+#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
+pub(crate) const WRITER_BYTE: u64 = (1 << 62) + 1021;
 
 /// The outcome of asking for the coordination lock.
 #[derive(Debug, PartialEq, Eq)]
@@ -40,29 +49,44 @@ pub(crate) enum Held {
     Exclusive,
 }
 
-/// The coordination lock on one open of the file.
+/// A lock on one byte of one open of the file.
 ///
 /// On Linux and the Apple platforms an exclusive lock needs the file open for writing. The
 /// handle must never be closed while the process runs: on Unix, closing any handle to a file
-/// drops all of the process's POSIX locks on it, including SQLite's. So do not drop a
-/// `CoordLock`; the registry keeps it for the life of the process.
+/// drops all of the process's POSIX locks on it, including SQLite's. So do not drop the last
+/// reference to the shared `Arc<File>`; the registry keeps its locks for the life of the
+/// process.
 pub(crate) struct CoordLock {
-    file: File,
+    file: Arc<File>,
+    byte: u64,
     state: Held,
 }
 
 impl CoordLock {
     /// Takes a separate open of the file: never SQLite's own handle, nor a clone of it. The
-    /// caller must keep it open (see the type's docs) and never close it.
-    pub(crate) fn new(file: File) -> Self {
+    /// caller must keep it open (see the type's docs) and never close it. Several locks on
+    /// different bytes can share one open.
+    pub(crate) fn new(file: Arc<File>, byte: u64) -> Self {
         Self {
             file,
+            byte,
             state: Held::None,
         }
     }
 
     pub(crate) fn file(&self) -> &File {
         &self.file
+    }
+
+    /// Whether another open file description (another handle on Windows) holds the byte in
+    /// any mode; the lock's own holds do not count. `None` where locks are unsupported. Takes
+    /// nothing, so it works on a file open read-only.
+    pub(crate) fn held_elsewhere(&self) -> io::Result<Option<bool>> {
+        match sys::held_elsewhere(&self.file, self.byte) {
+            Ok(held) => Ok(Some(held)),
+            Err(err) if sys::is_unsupported(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
     }
 
     /// Whether upgrading from shared to exclusive keeps the lock throughout. Where it does
@@ -81,7 +105,7 @@ impl CoordLock {
         match self.state {
             Held::Shared => Ok(Acquire::Acquired),
             Held::Exclusive => self.downgrade().map(|()| Acquire::Acquired),
-            Held::None => self.take(sys::try_lock(&self.file, false), Held::Shared),
+            Held::None => self.take(sys::try_lock(&self.file, self.byte, false), Held::Shared),
         }
     }
 
@@ -92,7 +116,7 @@ impl CoordLock {
             Held::Shared => Ok(Acquire::Acquired),
             Held::Exclusive => self.downgrade().map(|()| Acquire::Acquired),
             Held::None => {
-                let locked = sys::lock(&self.file, false).map(|()| true);
+                let locked = sys::lock(&self.file, self.byte, false).map(|()| true);
                 self.take(locked, Held::Shared)
             }
         }
@@ -105,21 +129,21 @@ impl CoordLock {
     pub(crate) fn try_exclusive(&mut self) -> io::Result<Acquire> {
         match self.state {
             Held::Exclusive => Ok(Acquire::Acquired),
-            Held::None => self.take(sys::try_lock(&self.file, true), Held::Exclusive),
+            Held::None => self.take(sys::try_lock(&self.file, self.byte, true), Held::Exclusive),
             Held::Shared if sys::CONVERTS_IN_PLACE => {
                 // fcntl replaces the shared lock with the exclusive one in a single step, and
                 // leaves the shared lock in place when the exclusive one is refused
-                self.take(sys::try_lock(&self.file, true), Held::Exclusive)
+                self.take(sys::try_lock(&self.file, self.byte, true), Held::Exclusive)
             }
             Held::Shared => {
                 // LockFileEx cannot convert a lock: the shared one is released first and taken
                 // again when the exclusive one is busy
-                sys::unlock(&self.file)?;
+                sys::unlock(&self.file, self.byte)?;
                 self.state = Held::None;
-                match self.take(sys::try_lock(&self.file, true), Held::Exclusive)? {
+                match self.take(sys::try_lock(&self.file, self.byte, true), Held::Exclusive)? {
                     Acquire::Busy => {
                         // Lost only if a writer took the byte in the gap; then nothing is held
-                        self.take(sys::try_lock(&self.file, false), Held::Shared)?;
+                        self.take(sys::try_lock(&self.file, self.byte, false), Held::Shared)?;
                         Ok(Acquire::Busy)
                     }
                     other => Ok(other),
@@ -135,13 +159,13 @@ impl CoordLock {
         match self.state {
             Held::Exclusive => Ok(Acquire::Acquired),
             Held::Shared if !sys::CONVERTS_IN_PLACE => {
-                sys::unlock(&self.file)?;
+                sys::unlock(&self.file, self.byte)?;
                 self.state = Held::None;
-                let locked = sys::lock(&self.file, true).map(|()| true);
+                let locked = sys::lock(&self.file, self.byte, true).map(|()| true);
                 self.take(locked, Held::Exclusive)
             }
             Held::None | Held::Shared => {
-                let locked = sys::lock(&self.file, true).map(|()| true);
+                let locked = sys::lock(&self.file, self.byte, true).map(|()| true);
                 self.take(locked, Held::Exclusive)
             }
         }
@@ -151,7 +175,7 @@ impl CoordLock {
     /// Without an exclusive lock, does nothing.
     pub(crate) fn downgrade(&mut self) -> io::Result<()> {
         if self.state == Held::Exclusive {
-            sys::downgrade(&self.file)?;
+            sys::downgrade(&self.file, self.byte)?;
             self.state = Held::Shared;
         }
         Ok(())
@@ -160,7 +184,7 @@ impl CoordLock {
     /// Lets go of the lock. Without one, does nothing.
     pub(crate) fn release(&mut self) -> io::Result<()> {
         if self.state != Held::None {
-            sys::unlock(&self.file)?;
+            sys::unlock(&self.file, self.byte)?;
             self.state = Held::None;
         }
         Ok(())
@@ -182,7 +206,6 @@ impl CoordLock {
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
 mod sys {
-    use super::COORD_BYTE;
     use std::fs::File;
     use std::io;
     use std::os::unix::io::AsRawFd;
@@ -221,14 +244,14 @@ mod sys {
         kind
     }
 
-    fn flock_struct(kind: libc::c_short) -> Flock {
+    fn flock_struct(kind: libc::c_short, byte: u64) -> Flock {
         // SAFETY: struct flock is plain old data, for which all zeroes is a valid value. Zeroed
         // rather than written field by field because its layout differs between Linux and the
         // Apple platforms; this also leaves l_pid at 0, as open file description locks require.
         let mut lock: Flock = unsafe { std::mem::zeroed() };
         lock.l_type = kind;
         lock.l_whence = libc::SEEK_SET.try_into().unwrap();
-        lock.l_start = COORD_BYTE.try_into().unwrap();
+        lock.l_start = byte.try_into().unwrap();
         lock.l_len = 1;
         lock
     }
@@ -266,8 +289,13 @@ mod sys {
     }
 
     // Retried on EINTR: a signal handler ran, which is not a failure to take the lock
-    fn fcntl_retrying(file: &File, command: libc::c_int, kind: libc::c_short) -> io::Result<()> {
-        let mut lock = flock_struct(kind);
+    fn fcntl_retrying(
+        file: &File,
+        command: libc::c_int,
+        kind: libc::c_short,
+        byte: u64,
+    ) -> io::Result<()> {
+        let mut lock = flock_struct(kind, byte);
         loop {
             if fcntl_lock(file, command, &mut lock) == 0 {
                 return Ok(());
@@ -288,8 +316,8 @@ mod sys {
     }
 
     /// \`Ok(false)\` when another open file description holds a conflicting lock.
-    pub(super) fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
-        match fcntl_retrying(file, libc::F_OFD_SETLK, kind(exclusive)) {
+    pub(super) fn try_lock(file: &File, byte: u64, exclusive: bool) -> io::Result<bool> {
+        match fcntl_retrying(file, libc::F_OFD_SETLK, kind(exclusive), byte) {
             Ok(()) => Ok(true),
             Err(err) => match err.raw_os_error() {
                 Some(libc::EAGAIN | libc::EACCES) => Ok(false),
@@ -298,17 +326,34 @@ mod sys {
         }
     }
 
-    pub(super) fn lock(file: &File, exclusive: bool) -> io::Result<()> {
-        fcntl_retrying(file, libc::F_OFD_SETLKW, kind(exclusive))
+    pub(super) fn lock(file: &File, byte: u64, exclusive: bool) -> io::Result<()> {
+        fcntl_retrying(file, libc::F_OFD_SETLKW, kind(exclusive), byte)
     }
 
     /// Replaces the exclusive lock with a shared one; a holder's conversion never conflicts.
-    pub(super) fn downgrade(file: &File) -> io::Result<()> {
-        fcntl_retrying(file, libc::F_OFD_SETLK, kind(false))
+    pub(super) fn downgrade(file: &File, byte: u64) -> io::Result<()> {
+        fcntl_retrying(file, libc::F_OFD_SETLK, kind(false), byte)
     }
 
-    pub(super) fn unlock(file: &File) -> io::Result<()> {
-        fcntl_retrying(file, libc::F_OFD_SETLK, lock_type(libc::F_UNLCK))
+    pub(super) fn unlock(file: &File, byte: u64) -> io::Result<()> {
+        fcntl_retrying(file, libc::F_OFD_SETLK, lock_type(libc::F_UNLCK), byte)
+    }
+
+    /// Asks whether an exclusive lock would conflict with one held through another open file
+    /// description. Taking no lock, it works on a descriptor open read-only.
+    pub(super) fn held_elsewhere(file: &File, byte: u64) -> io::Result<bool> {
+        let mut lock = flock_struct(lock_type(libc::F_WRLCK), byte);
+        loop {
+            if fcntl_lock(file, libc::F_OFD_GETLK, &mut lock) == 0 {
+                // On a conflict the kernel rewrites the struct with the holder's lock;
+                // otherwise it sets the type to F_UNLCK
+                return Ok(lock.l_type != lock_type(libc::F_UNLCK));
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
     }
 }
 
@@ -317,7 +362,6 @@ mod sys {
 // unlock releases one of them, the exclusive one first.
 #[cfg(windows)]
 mod sys {
-    use super::COORD_BYTE;
     use std::fs::File;
     use std::io;
     use std::os::windows::io::AsRawHandle;
@@ -385,12 +429,12 @@ mod sys {
             )
     }
 
-    fn overlapped(event: Handle) -> Overlapped {
+    fn overlapped(event: Handle, byte: u64) -> Overlapped {
         Overlapped {
             internal: 0,
             internal_high: 0,
-            offset: (COORD_BYTE & u64::from(Dword::MAX)) as Dword,
-            offset_high: (COORD_BYTE >> 32) as Dword,
+            offset: (byte & u64::from(Dword::MAX)) as Dword,
+            offset_high: (byte >> 32) as Dword,
             event,
         }
     }
@@ -404,10 +448,10 @@ mod sys {
     }
 
     /// \`Ok(false)\` when another handle holds a conflicting lock.
-    pub(super) fn try_lock(file: &File, exclusive: bool) -> io::Result<bool> {
+    pub(super) fn try_lock(file: &File, byte: u64, exclusive: bool) -> io::Result<bool> {
         // LOCKFILE_FAIL_IMMEDIATELY is answered rather than queued, so nothing completes into
         // the overlapped structure after the call returns and it can live on the stack
-        let mut overlapped = overlapped(core::ptr::null_mut());
+        let mut overlapped = overlapped(core::ptr::null_mut(), byte);
         // SAFETY: the handle is open for as long as \`file\` is borrowed, and the overlapped
         // structure outlives the call, which does not keep it
         let ok = unsafe {
@@ -433,14 +477,14 @@ mod sys {
 
     // A handle opened for asynchronous I/O answers ERROR_IO_PENDING and completes the request
     // later; waiting on the event settles it before the overlapped structure leaves the stack
-    pub(super) fn lock(file: &File, exclusive: bool) -> io::Result<()> {
+    pub(super) fn lock(file: &File, byte: u64, exclusive: bool) -> io::Result<()> {
         let handle = file.as_raw_handle();
         // SAFETY: an unnamed auto-reset event with default security; checked for null below
         let event = unsafe { CreateEventW(core::ptr::null_mut(), 0, 0, core::ptr::null()) };
         if event.is_null() {
             return Err(io::Error::last_os_error());
         }
-        let mut overlapped = overlapped(event);
+        let mut overlapped = overlapped(event, byte);
         // SAFETY: the handle is open for as long as \`file\` is borrowed; the overlapped
         // structure and its event outlive the request, which is settled before they are dropped
         let result = unsafe {
@@ -469,19 +513,31 @@ mod sys {
 
     /// Takes the shared lock beside the exclusive one, then releases the exclusive one, so the
     /// byte is held throughout.
-    pub(super) fn downgrade(file: &File) -> io::Result<()> {
+    pub(super) fn downgrade(file: &File, byte: u64) -> io::Result<()> {
         // A handle's own exclusive lock does not conflict with its shared one
-        if !try_lock(file, false)? {
+        if !try_lock(file, byte, false)? {
             return Err(io::Error::other(
                 "could not take the shared coordination lock",
             ));
         }
         // The first unlock of a range held both ways releases the exclusive lock
-        unlock(file)
+        unlock(file, byte)
     }
 
-    pub(super) fn unlock(file: &File) -> io::Result<()> {
-        let mut overlapped = overlapped(core::ptr::null_mut());
+    /// Whether another handle holds the byte in any mode: an exclusive lock is tried and, if
+    /// taken, let go again at once. The handle's own locks do not conflict with it, and the
+    /// unlock releases the exclusive lock just taken, before any of the handle's own.
+    pub(super) fn held_elsewhere(file: &File, byte: u64) -> io::Result<bool> {
+        if try_lock(file, byte, true)? {
+            unlock(file, byte)?;
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+
+    pub(super) fn unlock(file: &File, byte: u64) -> io::Result<()> {
+        let mut overlapped = overlapped(core::ptr::null_mut(), byte);
         // SAFETY: the handle is open for as long as \`file\` is borrowed; unlocking is answered
         // at once, so the overlapped structure outlives its use
         let ok = unsafe { UnlockFileEx(file.as_raw_handle(), 0, 1, 0, &raw mut overlapped) };
@@ -511,28 +567,33 @@ mod sys {
         err.kind() == io::ErrorKind::Unsupported
     }
 
-    pub(super) fn try_lock(_file: &File, _exclusive: bool) -> io::Result<bool> {
+    pub(super) fn try_lock(_file: &File, _byte: u64, _exclusive: bool) -> io::Result<bool> {
         Err(unsupported())
     }
 
-    pub(super) fn lock(_file: &File, _exclusive: bool) -> io::Result<()> {
+    pub(super) fn lock(_file: &File, _byte: u64, _exclusive: bool) -> io::Result<()> {
         Err(unsupported())
     }
 
-    pub(super) fn downgrade(_file: &File) -> io::Result<()> {
+    pub(super) fn downgrade(_file: &File, _byte: u64) -> io::Result<()> {
         Err(unsupported())
     }
 
-    pub(super) fn unlock(_file: &File) -> io::Result<()> {
+    pub(super) fn unlock(_file: &File, _byte: u64) -> io::Result<()> {
+        Err(unsupported())
+    }
+
+    pub(super) fn held_elsewhere(_file: &File, _byte: u64) -> io::Result<bool> {
         Err(unsupported())
     }
 }
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
-    use super::{Acquire, CoordLock, Held};
+    use super::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, WRITER_BYTE};
     use std::fs::{File, OpenOptions};
     use std::path::Path;
+    use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
 
@@ -548,7 +609,14 @@ mod tests {
 
     /// Two separate opens of one file, so two open file descriptions (handles on Windows)
     fn two(path: &Path) -> (CoordLock, CoordLock) {
-        (CoordLock::new(open(path)), CoordLock::new(open(path)))
+        (
+            CoordLock::new(Arc::new(open(path)), COORD_BYTE),
+            CoordLock::new(Arc::new(open(path)), COORD_BYTE),
+        )
+    }
+
+    fn on(path: &Path, byte: u64) -> CoordLock {
+        CoordLock::new(Arc::new(open(path)), byte)
     }
 
     fn scratch() -> (tempfile::TempDir, std::path::PathBuf) {
@@ -683,5 +751,59 @@ mod tests {
         assert!(start.elapsed() >= Duration::from_millis(150));
         let mut a = holder.join().unwrap();
         assert_eq!(a.try_shared().unwrap(), Acquire::Acquired);
+    }
+
+    #[test]
+    fn bytes_are_independent() {
+        let (_dir, path) = scratch();
+        let mut a = on(&path, COORD_BYTE);
+        let mut b_reader = on(&path, READER_BYTE);
+        let mut b_writer = on(&path, WRITER_BYTE);
+        assert_eq!(a.try_exclusive().unwrap(), Acquire::Acquired);
+        assert_eq!(b_reader.try_shared().unwrap(), Acquire::Acquired);
+        assert_eq!(b_writer.try_exclusive().unwrap(), Acquire::Acquired);
+    }
+
+    #[test]
+    fn one_file_three_bytes() {
+        let (_dir, path) = scratch();
+        let file = Arc::new(open(&path));
+        let mut locks = Vec::new();
+        for byte in [COORD_BYTE, READER_BYTE, WRITER_BYTE] {
+            let mut lock = CoordLock::new(Arc::clone(&file), byte);
+            assert_eq!(lock.try_exclusive().unwrap(), Acquire::Acquired);
+            locks.push(lock);
+        }
+    }
+
+    #[test]
+    fn held_elsewhere_sees_other_handle() {
+        let (_dir, path) = scratch();
+        let mut a = on(&path, WRITER_BYTE);
+        let b = on(&path, WRITER_BYTE);
+        assert_eq!(b.held_elsewhere().unwrap(), Some(false));
+        assert_eq!(a.try_shared().unwrap(), Acquire::Acquired);
+        assert_eq!(b.held_elsewhere().unwrap(), Some(true));
+        a.release().unwrap();
+        assert_eq!(b.held_elsewhere().unwrap(), Some(false));
+    }
+
+    #[test]
+    fn held_elsewhere_ignores_own_handle() {
+        let (_dir, path) = scratch();
+        let mut a = on(&path, WRITER_BYTE);
+        assert_eq!(a.try_shared().unwrap(), Acquire::Acquired);
+        assert_eq!(a.held_elsewhere().unwrap(), Some(false));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn held_elsewhere_on_read_only_handle() {
+        let (_dir, path) = scratch();
+        let mut a = on(&path, WRITER_BYTE);
+        let b = CoordLock::new(Arc::new(File::open(&path).unwrap()), WRITER_BYTE);
+        assert_eq!(a.try_shared().unwrap(), Acquire::Acquired);
+        assert_eq!(b.held_elsewhere().unwrap(), Some(true));
+        assert_eq!(b.held(), Held::None);
     }
 }
