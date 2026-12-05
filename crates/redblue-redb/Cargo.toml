@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version = "1.90" # redb 5.0.1 needs 1.90
 license.workspace = true
 repository.workspace = true
-publish = false
+readme.workspace = true
+keywords = ["redb", "seal", "checksum", "blake3", "integrity"]
+categories = ["database", "filesystem"]
 
 [dependencies]
 redb = "5"
