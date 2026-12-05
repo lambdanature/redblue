@@ -1,6 +1,6 @@
 [package]
 name = "redblue"
-version = "0.1.0"
+version = "0.2.0"
 description = "Seal files with an embedded BLAKE3 trailer and verify them later"
 edition.workspace = true
 rust-version.workspace = true

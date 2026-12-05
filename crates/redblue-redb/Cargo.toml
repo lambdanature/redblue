@@ -1,0 +1,19 @@
+[package]
+name = "redblue-redb"
+version = "0.1.0"
+description = "A redb storage backend that keeps redb files sealed with a redblue trailer"
+edition.workspace = true
+rust-version = "1.90" # redb 5.0.1 needs 1.90
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[dependencies]
+redb = "5"
+redblue = { path = "../redblue", version = "0.2.0" }
+
+[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
