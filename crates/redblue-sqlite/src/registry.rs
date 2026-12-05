@@ -120,7 +120,6 @@ fn is_read_only_refusal(err: &io::Error) -> bool {
 /// closing connection elsewhere that is sealing the file. Where byte-range locks are not
 /// supported it goes on uncoordinated. A writable connection gets a read-write handle unless
 /// the file cannot be opened for writing.
-#[allow(dead_code)] // called from xOpen (Task 4)
 pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
     let id = FileId::of_path(path)?;
     let entry = entry(id);
@@ -158,7 +157,6 @@ pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
 }
 
 /// Records that a connection removed the file's seal, so the last close should seal it again.
-#[allow(dead_code)] // called when the first write removes the trailer (Task 4)
 pub(crate) fn note_seal_removed(id: &FileId) {
     if let Some(entry) = existing(id) {
         lock(&entry).seal_removed = true;
@@ -191,7 +189,6 @@ impl LastClose<'_> {
 ///
 /// `on_last` runs with the file's entry locked, so connections opening the file wait for it;
 /// it must not call back into the registry for the same file.
-#[allow(dead_code)] // called from xClose (Task 5)
 pub(crate) fn release(
     id: &FileId,
     on_last: impl FnOnce(&mut LastClose<'_>) -> CloseOutcome,
