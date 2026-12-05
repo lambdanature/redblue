@@ -18,8 +18,7 @@ pub const VFS_NAME: &str = "redblue";
 pub(crate) struct ShimVfs {
     /// The VFS it wraps: SQLite's default when it was registered.
     pub(crate) root: *mut ffi::sqlite3_vfs,
-    /// Read by the main-file logic of later tasks.
-    #[allow(dead_code)]
+    /// The settings it was registered with.
     pub(crate) options: Options,
 }
 
@@ -206,9 +205,11 @@ unsafe extern "C" fn x_open(
             out_flags
         );
     }
+    // SAFETY: SQLite calls xOpen with the shim's own VFS
+    let verify = unsafe { shim(vfs) }.options.verify;
     // SAFETY: SQLite calls xOpen with the shim's VFS and a file object of szOsFile bytes,
     // which os_file_size made room for the shim's part and the root's
-    unsafe { file::open_main(root(vfs), name, file, flags, out_flags) }
+    unsafe { file::open_main(root(vfs), name, file, flags, out_flags, verify) }
 }
 
 unsafe extern "C" fn x_delete(

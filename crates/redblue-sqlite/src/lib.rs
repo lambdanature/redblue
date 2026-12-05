@@ -32,6 +32,7 @@
 
 mod error;
 mod file;
+mod inner;
 #[allow(dead_code)] // copied whole from redblue-redb, which uses every method
 mod lock;
 mod options;

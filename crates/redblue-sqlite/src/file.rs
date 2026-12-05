@@ -1,5 +1,6 @@
-//! The shim's file object for main database files, and its I/O methods. For now every method
-//! goes straight to the wrapped file; later the main-file logic of ADR-004 hooks in here.
+//! The shim's file object for main database files, and its I/O methods. A named main file is
+//! checked on open, its trailer is hidden from SQLite, and the trailer comes off before the
+//! first write (ADR-004 sections 2 and 3); everything else goes straight to the wrapped file.
 //!
 //! Layout as in SQLite's `ext/misc/cksumvfs.c`: SQLite allocates `szOsFile` bytes per file;
 //! the [`ShimFile`] comes first and the wrapped VFS's own file object follows at
@@ -7,15 +8,42 @@
 //! directly into the whole allocation and never see these methods.
 
 use std::ffi::{CStr, c_char, c_int, c_void};
+use std::path::PathBuf;
 use std::ptr;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use libsqlite3_sys as ffi;
+use redblue::{Inspection, Status, Storage};
+
+use crate::inner::InnerFile;
+use crate::registry::{self, FileId};
+use crate::{CloseOutcome, Verify};
+
+/// How long opening waits for SQLite's `SHARED` lock to check the seal, and how often it tries.
+const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// The shim's part of a main database file. SQLite sees it as an `sqlite3_file`, so `base`
 /// must come first.
 #[repr(C)]
 pub(crate) struct ShimFile {
     base: ffi::sqlite3_file,
+    /// Set for named main files; nameless ones (temporary databases) are passed through.
+    state: Option<Box<MainState>>,
+}
+
+/// What the shim keeps for a named main database file.
+struct MainState {
+    /// The file's entry in the registry.
+    id: FileId,
+    /// Whether the wrapped file was opened for writing.
+    #[allow(dead_code)] // read when sealing on close (Task 5)
+    writable: bool,
+    /// Whether this connection has seen the file without a seal. Until then, the file's end
+    /// is inspected whenever its size matters: another connection may remove the seal while
+    /// this one is idle. Nothing seals the file while this connection has it open.
+    seen_unsealed: bool,
 }
 
 /// Where the wrapped file object starts, rounded up so it is aligned for any field the
@@ -61,7 +89,19 @@ static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {
     xUnfetch: Some(x_unfetch),
 };
 
-/// Opens main database file `name` with the root VFS into the wrapped part of `file`.
+/// The shim's part of `file`.
+///
+/// # Safety
+///
+/// `file` must hold a [`ShimFile`] written by [`open_main`] and not yet dropped, with no other
+/// reference to it alive.
+unsafe fn shim_mut<'a>(file: *mut ffi::sqlite3_file) -> &'a mut ShimFile {
+    // SAFETY: the caller's guarantee
+    unsafe { &mut *file.cast::<ShimFile>() }
+}
+
+/// Opens main database file `name` with the root VFS into the wrapped part of `file`. A named
+/// file is then registered and its seal checked as `verify` says.
 ///
 /// # Safety
 ///
@@ -73,6 +113,7 @@ pub(crate) unsafe fn open_main(
     file: *mut ffi::sqlite3_file,
     flags: c_int,
     out_flags: *mut c_int,
+    verify: Verify,
 ) -> c_int {
     let shim = file.cast::<ShimFile>();
     // SAFETY: file is large enough for a ShimFile and aligned for it (SQLite aligns its
@@ -83,15 +124,22 @@ pub(crate) unsafe fn open_main(
             base: ffi::sqlite3_file {
                 pMethods: ptr::null(),
             },
+            state: None,
         });
     }
     // SAFETY: the caller's guarantees
     let sub = unsafe { wrapped(file) };
+    // Whether the file opened for writing: a read-write open may fall back to read-only
+    let mut opened_flags = flags;
     // SAFETY: root is a registered VFS; sub has room for the root's szOsFile bytes
     let rc = match unsafe { (*root).xOpen } {
-        Some(open) => unsafe { open(root, name, sub, flags, out_flags) },
+        Some(open) => unsafe { open(root, name, sub, flags, &mut opened_flags) },
         None => return ffi::SQLITE_CANTOPEN,
     };
+    if !out_flags.is_null() {
+        // SAFETY: SQLite passes a valid out pointer or null
+        unsafe { *out_flags = opened_flags };
+    }
     // SAFETY: the root's xOpen set sub's pMethods, to null or to its methods
     let sub_open = !unsafe { (*sub).pMethods }.is_null();
     // SQLite closes a file whose open failed only if it has methods; give the shim's methods
@@ -100,7 +148,169 @@ pub(crate) unsafe fn open_main(
         // SAFETY: shim was initialised above
         unsafe { (*shim).base.pMethods = &IO_METHODS };
     }
-    rc
+    if rc != ffi::SQLITE_OK || name.is_null() {
+        return rc;
+    }
+
+    let writable = opened_flags & ffi::SQLITE_OPEN_READWRITE != 0;
+    // SAFETY: SQLite passes a NUL-terminated full path name for a named file
+    let name = unsafe { CStr::from_ptr(name) };
+    // SAFETY: sub was opened above
+    match unsafe { check_on_open(name, sub, writable, verify) } {
+        Ok(state) => {
+            // SAFETY: shim was initialised above, and nothing else refers to it yet
+            unsafe { (*shim).state = Some(Box::new(state)) };
+            ffi::SQLITE_OK
+        }
+        Err(rc) => {
+            // A failed open must leave no methods, so SQLite does not close the file again
+            // SAFETY: sub was opened above and has methods
+            if let Some(close) = unsafe { (*(*sub).pMethods).xClose } {
+                // SAFETY: closing the open file once
+                unsafe { close(sub) };
+            }
+            // SAFETY: shim was initialised above; nothing refers to it after this
+            unsafe {
+                (*shim).base.pMethods = ptr::null();
+                ptr::drop_in_place(shim);
+            }
+            rc
+        }
+    }
+}
+
+/// The path of a main database file, from the name SQLite gives `xOpen`.
+fn path_of(name: &CStr) -> Option<PathBuf> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        Some(PathBuf::from(std::ffi::OsStr::from_bytes(name.to_bytes())))
+    }
+    #[cfg(not(unix))]
+    {
+        // SQLite's names are UTF-8 on Windows
+        name.to_str().ok().map(PathBuf::from)
+    }
+}
+
+/// Registers the open main file `sub` and checks its seal as `verify` says, holding SQLite's
+/// `SHARED` lock so no SQLite writer changes it meanwhile. Fails with a SQLite result code,
+/// having let go of the registration.
+///
+/// # Safety
+///
+/// `sub` must be an open file object of the root VFS.
+unsafe fn check_on_open(
+    name: &CStr,
+    sub: *mut ffi::sqlite3_file,
+    writable: bool,
+    verify: Verify,
+) -> Result<MainState, c_int> {
+    let path = path_of(name).ok_or(ffi::SQLITE_CANTOPEN)?;
+    let id = registry::acquire(&path, writable).map_err(|_| ffi::SQLITE_IOERR)?;
+    // SAFETY: the caller's guarantee
+    match unsafe { check_shared(sub, verify) } {
+        Ok(sealed) => Ok(MainState {
+            id,
+            writable,
+            seen_unsealed: !sealed,
+        }),
+        Err(rc) => {
+            registry::release(&id, |_| CloseOutcome::NotRequested);
+            Err(rc)
+        }
+    }
+}
+
+/// Takes SQLite's `SHARED` lock on `sub`, checks the seal, and unlocks. `Ok(true)` if the file
+/// is sealed.
+///
+/// # Safety
+///
+/// `sub` must be an open file object of the root VFS, holding no lock.
+unsafe fn check_shared(sub: *mut ffi::sqlite3_file, verify: Verify) -> Result<bool, c_int> {
+    // SAFETY: the caller's guarantee
+    let methods = unsafe { &*(*sub).pMethods };
+    let (Some(lock), Some(unlock)) = (methods.xLock, methods.xUnlock) else {
+        return Err(ffi::SQLITE_IOERR_LOCK);
+    };
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        // SAFETY: an open file
+        match unsafe { lock(sub, ffi::SQLITE_LOCK_SHARED) } {
+            ffi::SQLITE_OK => break,
+            ffi::SQLITE_BUSY if Instant::now() < deadline => thread::sleep(LOCK_RETRY),
+            rc => return Err(rc),
+        }
+    }
+    // SAFETY: the caller's guarantee; sub stays open for the call
+    let result = check(&mut unsafe { InnerFile::new(sub) }, verify);
+    // SAFETY: an open file that holds the SHARED lock taken above
+    let rc = unsafe { unlock(sub, ffi::SQLITE_LOCK_NONE) };
+    let sealed = result?;
+    if rc != ffi::SQLITE_OK {
+        return Err(rc);
+    }
+    Ok(sealed)
+}
+
+/// Inspects the file's end and applies `verify`, as redblue-redb does: whether the file is
+/// sealed, or the result code it must not be opened with.
+fn check(file: &mut InnerFile, verify: Verify) -> Result<bool, c_int> {
+    let io = |_| ffi::SQLITE_IOERR;
+    match redblue::inspect_storage(file).map_err(io)? {
+        Inspection::Sealed { .. } => {
+            if verify != Verify::Skip {
+                match redblue::verify_storage(file).map_err(io)? {
+                    Status::Valid => {}
+                    Status::Corrupt | Status::DamagedSeal => return Err(ffi::SQLITE_CORRUPT),
+                    Status::UnsupportedVersion | Status::NotSealed => {
+                        return Err(ffi::SQLITE_CANTOPEN);
+                    }
+                }
+            }
+            Ok(true)
+        }
+        Inspection::NotSealed if verify == Verify::Require => Err(ffi::SQLITE_CANTOPEN),
+        Inspection::NotSealed => Ok(false),
+        Inspection::DamagedSeal => Err(ffi::SQLITE_CORRUPT),
+        Inspection::UnsupportedVersion => Err(ffi::SQLITE_CANTOPEN),
+        // A kind of seal this version does not know of: refuse it, as redblue-redb does
+        _ => Err(ffi::SQLITE_IOERR),
+    }
+}
+
+/// Before the first write, truncate or sync through this connection: removes the seal if the
+/// file still has one, so SQLite neither leaves a stale one behind nor writes over it. SQLite
+/// holds its `EXCLUSIVE` lock here, so no other connection reads meanwhile. `SQLITE_OK`, or
+/// `failed` if inspecting or removing the seal failed.
+///
+/// # Safety
+///
+/// `file` must be a file the shim opened, and SQLite must not be using it elsewhere.
+unsafe fn remove_seal_before_write(file: *mut ffi::sqlite3_file, failed: c_int) -> c_int {
+    // SAFETY: the caller's guarantee
+    let shim = unsafe { shim_mut(file) };
+    let Some(state) = shim.state.as_deref_mut() else {
+        return ffi::SQLITE_OK;
+    };
+    if state.seen_unsealed {
+        return ffi::SQLITE_OK;
+    }
+    // SAFETY: the shim's methods are installed only while the wrapped file is open
+    let mut inner = unsafe { InnerFile::new(wrapped(file)) };
+    match redblue::inspect_storage(&mut inner) {
+        Ok(Inspection::Sealed { content_len }) => {
+            if inner.set_len(content_len).is_err() || inner.sync().is_err() {
+                return failed;
+            }
+            registry::note_seal_removed(&state.id);
+        }
+        Ok(_) => {}
+        Err(_) => return failed,
+    }
+    state.seen_unsealed = true;
+    ffi::SQLITE_OK
 }
 
 /// Calls the wrapped file's method `$method` if its methods' `iVersion` is at least `$version`
@@ -125,6 +335,11 @@ macro_rules! delegate {
 }
 
 unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
+    // SAFETY: SQLite closes a file once, with no other call on it running
+    if let Some(state) = unsafe { shim_mut(file) }.state.take() {
+        // Sealing on close comes with ADR-004 section 4
+        registry::release(&state.id, |_| CloseOutcome::NotRequested);
+    }
     let rc = delegate!(file, 1, xClose, ffi::SQLITE_OK);
     // SAFETY: open_main wrote a ShimFile here, and SQLite closes a file once
     unsafe { ptr::drop_in_place(file.cast::<ShimFile>()) };
@@ -146,6 +361,11 @@ unsafe extern "C" fn x_write(
     amount: c_int,
     offset: ffi::sqlite3_int64,
 ) -> c_int {
+    // SAFETY: SQLite calls xWrite on a file the shim opened, one call at a time
+    let rc = unsafe { remove_seal_before_write(file, ffi::SQLITE_IOERR_WRITE) };
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
     delegate!(
         file,
         1,
@@ -158,10 +378,20 @@ unsafe extern "C" fn x_write(
 }
 
 unsafe extern "C" fn x_truncate(file: *mut ffi::sqlite3_file, size: ffi::sqlite3_int64) -> c_int {
+    // SAFETY: SQLite calls xTruncate on a file the shim opened, one call at a time
+    let rc = unsafe { remove_seal_before_write(file, ffi::SQLITE_IOERR_TRUNCATE) };
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
     delegate!(file, 1, xTruncate, ffi::SQLITE_IOERR_TRUNCATE, size)
 }
 
 unsafe extern "C" fn x_sync(file: *mut ffi::sqlite3_file, flags: c_int) -> c_int {
+    // SAFETY: SQLite calls xSync on a file the shim opened, one call at a time
+    let rc = unsafe { remove_seal_before_write(file, ffi::SQLITE_IOERR_FSYNC) };
+    if rc != ffi::SQLITE_OK {
+        return rc;
+    }
     delegate!(file, 1, xSync, ffi::SQLITE_IOERR_FSYNC, flags)
 }
 
@@ -169,6 +399,27 @@ unsafe extern "C" fn x_file_size(
     file: *mut ffi::sqlite3_file,
     size: *mut ffi::sqlite3_int64,
 ) -> c_int {
+    // SAFETY: SQLite calls xFileSize on a file the shim opened, one call at a time
+    let shim = unsafe { shim_mut(file) };
+    if let Some(state) = shim.state.as_deref_mut()
+        && !state.seen_unsealed
+    {
+        // SAFETY: the shim's methods are installed only while the wrapped file is open
+        let mut inner = unsafe { InnerFile::new(wrapped(file)) };
+        match redblue::inspect_storage(&mut inner) {
+            // The size without the trailer, so SQLite never sees it
+            Ok(Inspection::Sealed { content_len }) => {
+                let Ok(content_len) = ffi::sqlite3_int64::try_from(content_len) else {
+                    return ffi::SQLITE_IOERR_FSTAT;
+                };
+                // SAFETY: SQLite passes a valid out pointer
+                unsafe { *size = content_len };
+                return ffi::SQLITE_OK;
+            }
+            Ok(_) => state.seen_unsealed = true,
+            Err(_) => return ffi::SQLITE_IOERR_FSTAT,
+        }
+    }
     delegate!(file, 1, xFileSize, ffi::SQLITE_IOERR_FSTAT, size)
 }
 
