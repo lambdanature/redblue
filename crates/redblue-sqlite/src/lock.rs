@@ -42,15 +42,18 @@ pub(crate) enum Held {
 
 /// The coordination lock on one open of the file.
 ///
-/// On Linux and the Apple platforms an exclusive lock needs the file open for writing. Dropping
-/// the lock closes the file, which releases whatever it holds.
+/// On Linux and the Apple platforms an exclusive lock needs the file open for writing. The
+/// handle must never be closed while the process runs: on Unix, closing any handle to a file
+/// drops all of the process's POSIX locks on it, including SQLite's. So do not drop a
+/// `CoordLock`; the registry keeps it for the life of the process.
 pub(crate) struct CoordLock {
     file: File,
     state: Held,
 }
 
 impl CoordLock {
-    /// Takes a separate open of the file: never redb's own handle, nor a clone of it.
+    /// Takes a separate open of the file: never SQLite's own handle, nor a clone of it. The
+    /// caller must keep it open (see the type's docs) and never close it.
     pub(crate) fn new(file: File) -> Self {
         Self {
             file,

@@ -222,8 +222,10 @@ on `libsqlite3-sys`, such as rusqlite.
 - **Verifying on open:** a sealed file is checked by default; you can skip
   the check or require a valid seal, as with redb.
 - **Sealing on close:** when the last connection in the process closes
-  cleanly, the file is sealed again if it was sealed when opened (or if
-  `seal_on_close` is on). It is left unsealed after a crash (hot journal), when
+  cleanly, the file is sealed again if a connection in this
+  process removed its seal (or if `seal_on_close` is on). If another process
+  still has the file open at that moment, it stays unsealed until it is sealed
+  later (`seal_on_close`, or `redblue seal` on the closed file). It is left unsealed after a crash (hot journal), when
   another process has the file open, or when the connection was read-only.
   `close_outcome(path)` says which.
 

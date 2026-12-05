@@ -168,13 +168,21 @@ for the life of the process**:
 - **Locks are per handle, not per process:** open file description locks
   on Linux and macOS, `LockFileEx` on Windows, as in redblue-redb, so
   they don't mix with SQLite's own POSIX locks.
+- **Without byte-range locks:** where the file system refuses them (some
+  network file systems), the lock reports `Unsupported` and the VFS goes on
+  uncoordinated. Risk: with several processes and `seal_on_close`, another
+  process can reseal while this connection is idle after its own write, and
+  its next in-place write then leaves a stale seal, which the next verified
+  open refuses as corrupt.
 - **Read-write first:** the coordination handle opens read-write when the
   file allows it, and read-only only as a fallback. So there is one handle
   in the common case. A writable connection on a file whose handle had to
   be read-only cannot take the exclusive lock and gets `SkippedReadOnly`.
 
 **Cost:** one or two file handles per distinct database file, held until
-the process exits, even after the database is closed. Fine for
+the process exits, even after the database is closed. A database deleted
+while the process runs keeps its disk space until the process exits, because
+its lock handle stays open. Fine for
 applications that use a few databases. A process that opens thousands of
 different files would run into its open-file limit. (Our call; chosen by
 the owner over using SQLite's own locks, which only show who is in a

@@ -369,16 +369,17 @@ unsafe fn seal_on_last_close(
         }
     }
     // SAFETY: the caller's guarantee
-    unsafe { seal_exclusive(sub) }
+    unsafe { seal_exclusive(sub, &state.path) }
 }
 
 /// Seals `sub` holding SQLite's `EXCLUSIVE` lock, so no SQLite connection elsewhere reads or
-/// writes it meanwhile, then unlocks. Never waits for the lock.
+/// writes it meanwhile, then unlocks. Never waits for the lock. Checks again, under the lock,
+/// for a crash left behind by another process (`path` is the database's path).
 ///
 /// # Safety
 ///
 /// `sub` must be an open wrapped file holding no SQLite lock.
-unsafe fn seal_exclusive(sub: *mut ffi::sqlite3_file) -> CloseOutcome {
+unsafe fn seal_exclusive(sub: *mut ffi::sqlite3_file, path: &Path) -> CloseOutcome {
     // SAFETY: the caller's guarantee
     let methods = unsafe { &*(*sub).pMethods };
     let (Some(lock), Some(unlock)) = (methods.xLock, methods.xUnlock) else {
@@ -405,6 +406,13 @@ unsafe fn seal_exclusive(sub: *mut ffi::sqlite3_file) -> CloseOutcome {
         }
     }
     let outcome = outcome.unwrap_or_else(|| {
+        // The caller checked for a hot journal or WAL before it had any lock, so a stock-SQLite
+        // writer in another process could have started a transaction and crashed since. With
+        // EXCLUSIVE held nobody can start one, so look again: sealing now would leave a seal
+        // next to a hot journal.
+        if unclean_shutdown(path) {
+            return CloseOutcome::SkippedUncleanShutdown;
+        }
         // SAFETY: the caller's guarantee; sub stays open for the call
         match redblue::seal_storage(&mut unsafe { InnerFile::new(sub) }) {
             Ok(()) => CloseOutcome::Sealed,
