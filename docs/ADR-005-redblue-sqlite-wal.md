@@ -56,7 +56,8 @@ default VFS. No new option: WAL works when the application turns it on.
 The shim wraps each `-wal` file. Before its first `xWrite`, it makes sure
 the main file is unsealed: if the trailer is still there, it truncates the
 main file to its real length through the coordination handle (ADR-004
-section 6) and syncs, then lets the write through. It finds the main file
+section 6) and syncs, under the seal lock (see Implementation notes), then
+lets the write through. It finds the main file
 with `sqlite3_filename_database()` on the name SQLite passed to `xOpen`.
 
 The main-file hooks from ADR-004 stay. They cover checkpoints and the header
@@ -192,6 +193,19 @@ open is coarser but predictable, and matches redblue-redb.
   seal, so a default VFS reports `NotRequested` on the next clean close. Only
   `seal_on_close` reseals it, as in rollback mode (ADR-004).
 - The old tests that checked WAL is refused were replaced by `tests/wal.rs`.
+- A **seal lock** guards the trailer: the seal byte `(1<<62)+1020` on the
+  coordination handle across processes, and a per-file reader/writer count
+  inside one process (one handle's locks don't conflict). Checking the seal
+  on open and the size check of a connection that has not yet seen the file
+  unsealed hold it shared; cutting the trailer off (inspect, truncate, sync)
+  holds it exclusively. Rollback mode needed none of this, because SQLite's
+  `SHARED` lock kept writers out. WAL removes that guarantee: the first
+  `-wal` write cuts the trailer through the coordination handle, and a
+  checkpoint writes the main file, both while others hold `SHARED`. Without
+  the seal lock a check in progress read past the new end, and two processes
+  could both see the seal and cut the file in turn, the second one cutting
+  off pages the first had already checkpointed. The seal lock is taken after
+  SQLite's own lock, and nobody holding it waits for the registry entry.
 
 ## Action Items
 
