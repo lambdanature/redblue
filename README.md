@@ -9,13 +9,15 @@ sealed, using nothing but the file.
 
 On top of that, redblue offers crates for specific storage systems. They
 keep the seal in step with the files the storage system writes. The first
-one is for [redb](https://github.com/cberner/redb).
+ones are for [redb](https://github.com/cberner/redb) and
+[SQLite](https://www.sqlite.org/).
 
 The trailer is called the **LUE**, short for *Lock-Up Epilogue*. A sealed
 redb file is a redb plus a LUE.
 
 > **Status:** early. The `redblue` library, the `redblue` command and the
-> `redblue-redb` backend work and are on crates.io. The API may still
+> `redblue-redb` backend work and are on crates.io. `redblue-sqlite` works
+> but is not published yet. The API may still
 > change before 1.0.
 > Design: [#1](https://github.com/lambdanature/redblue/issues/1).
 
@@ -45,6 +47,7 @@ also rewrite the digest.
 | `redblue` | Any file | `seal`, `verify` and `unseal` on a path or an open file |
 | `redblue-cli` | The shell | The `redblue` command, see below |
 | `redblue-redb` | redb databases | A redb `StorageBackend` that hides the seal from redb, removes it when opened for writing and can reseal on close |
+| `redblue-sqlite` | SQLite databases | A SQLite VFS (virtual file system) that hides the seal from SQLite, removes it before the first write and reseals on a clean last close. Rollback journal only |
 
 The core crate knows nothing about any storage system. Integrations are
 built on it, so users who only need file sealing don't pull in redb or any
@@ -53,6 +56,7 @@ other dependency.
 ```sh
 cargo add redblue          # the library
 cargo add redblue-redb     # the redb backend
+cargo add redblue-sqlite   # the SQLite VFS (not published yet)
 cargo install redblue-cli  # the redblue command
 ```
 
@@ -204,6 +208,48 @@ unseal it first:
 redblue::unseal("data.redb")?;                 // returns the exact file redb wrote
 let db = redb::Database::open("data.redb")?;
 ```
+
+## SQLite integration
+
+The `redblue-sqlite` crate registers a SQLite VFS named `redblue`. It wraps
+SQLite's default VFS and only steps in for the main database file, so there
+is no change to SQLite or its file format. It works with any wrapper built
+on `libsqlite3-sys`, such as rusqlite.
+
+- **Reading:** SQLite sees the file without the trailer, exactly as it wrote it.
+- **Writing:** the trailer is cut off before the first write, so a crash
+  leaves the file unsealed, never with an old seal.
+- **Verifying on open:** a sealed file is checked by default; you can skip
+  the check or require a valid seal, as with redb.
+- **Sealing on close:** when the last connection in the process closes
+  cleanly, the file is sealed again if it was sealed when opened (or if
+  `seal_on_close` is on). It is left unsealed after a crash (hot journal), when
+  another process has the file open, or when the connection was read-only.
+  `close_outcome(path)` says which.
+
+```rust
+use rusqlite::{Connection, OpenFlags};
+
+redblue_sqlite::register(redblue_sqlite::Options::default())?;
+let conn = Connection::open_with_flags_and_vfs(
+    "data.sqlite", OpenFlags::default(), "redblue")?;
+// ... use the database ...
+drop(conn);
+let outcome = redblue_sqlite::close_outcome("data.sqlite");   // Some(CloseOutcome::Sealed), ...
+```
+
+Limits:
+
+- **Rollback journal only.** `PRAGMA journal_mode = WAL` is refused, and so is
+  opening a database that is already in WAL mode.
+- **Stock SQLite leaves stale seals.** A write through plain SQLite, without
+  the VFS, keeps the old trailer or cuts it off. `verify` then says corrupt
+  or not sealed although the data is fine.
+- **Connections outside the VFS are not seen.** Only connections opened
+  through `redblue` count when deciding whether the file is in use.
+- **One file handle per database file** stays open until the process exits.
+  SQLite's locks would be lost if it were closed. A process that opens
+  thousands of different databases can run out of file handles.
 
 ## Not in scope
 

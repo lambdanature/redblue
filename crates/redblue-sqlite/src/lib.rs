@@ -20,6 +20,11 @@
 //!     redblue_sqlite::VFS_NAME,
 //! )?;
 //! conn.execute_batch("CREATE TABLE t (v TEXT); INSERT INTO t VALUES ('a')")?;
+//! drop(conn);
+//! assert_eq!(
+//!     redblue_sqlite::close_outcome(&path),
+//!     Some(redblue_sqlite::CloseOutcome::NotRequested),
+//! );
 //! # Ok(())
 //! # }
 //! ```
