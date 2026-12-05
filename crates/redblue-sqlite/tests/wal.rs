@@ -313,3 +313,100 @@ fn crash_in_wal_mode_then_clean_close_reseals() {
     assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
     assert!(!sibling(&path, "-wal").exists());
 }
+
+#[test]
+fn two_connections_one_process_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_sealed_wal_db(dir.path());
+    let a = open(&path);
+    assert_eq!(count(&a), ROWS);
+    let b = open(&path);
+    insert(&b, "from b");
+    assert_eq!(redblue::verify(&path).unwrap(), Status::NotSealed);
+    assert_eq!(count(&a), ROWS + 1);
+    a.query_row("PRAGMA wal_checkpoint", [], |_| Ok(()))
+        .unwrap();
+    assert_eq!(integrity(&a), "ok");
+    drop(b);
+    drop(a);
+    assert_eq!(close_outcome(&path), Some(CloseOutcome::Sealed));
+    assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+    assert_eq!(stock_count(&path), ROWS + 1);
+}
+
+/// A sealed WAL database large enough that verifying it on open takes a while: `rows` rows of
+/// a 4 KiB blob in table `t`.
+fn make_big_sealed_wal_db(dir: &Path, rows: i64) -> PathBuf {
+    let path = dir.join("big.sqlite");
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(journal_mode(&conn, "WAL"), "wal");
+    conn.execute_batch(&format!(
+        "CREATE TABLE t (id INTEGER PRIMARY KEY, v BLOB);
+         WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < {rows})
+         INSERT INTO t (v) SELECT randomblob(4096) FROM n;"
+    ))
+    .unwrap();
+    drop(conn);
+    redblue::seal(&path).unwrap();
+    path
+}
+
+/// Connections that open, verify and read in a loop while another connection in the same
+/// process makes the first WAL write, which removes the trailer: no open or read may fail
+/// because the trailer went away under a check of the seal or of the file's size.
+#[test]
+fn verify_on_open_while_wal_writer_unseals() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    const BIG_ROWS: i64 = 4000;
+    const ROUNDS: usize = 3;
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_big_sealed_wal_db(dir.path(), BIG_ROWS);
+    let flags = OpenFlags::default();
+    for round in 0..ROUNDS {
+        let written = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(Barrier::new(2));
+        let reader = {
+            let (path, written, start) = (path.clone(), Arc::clone(&written), Arc::clone(&start));
+            thread::spawn(move || {
+                let mut errors = Vec::new();
+                let mut after = 0;
+                start.wait();
+                while after < 3 {
+                    if written.load(Ordering::SeqCst) {
+                        after += 1;
+                    }
+                    match Connection::open_with_flags_and_vfs(&path, flags, wal_vfs()) {
+                        Ok(conn) => {
+                            let rows = conn
+                                .query_row("SELECT count(*) FROM t", [], |r| r.get::<_, i64>(0));
+                            if let Err(err) = rows {
+                                errors.push(format!("read: {err}"));
+                            }
+                        }
+                        Err(err) => errors.push(format!("open: {err}")),
+                    }
+                }
+                errors
+            })
+        };
+        start.wait();
+        // Let the reader get into its first verification
+        thread::sleep(std::time::Duration::from_millis(5 + 20 * round as u64));
+        let writer = Connection::open_with_flags_and_vfs(&path, flags, wal_vfs()).unwrap();
+        writer
+            .execute("INSERT INTO t (v) VALUES (randomblob(16))", [])
+            .unwrap();
+        written.store(true, Ordering::SeqCst);
+        let errors = reader.join().unwrap();
+        drop(writer);
+        assert!(errors.is_empty(), "round {round}: {errors:?}");
+        assert_eq!(close_outcome(&path), Some(CloseOutcome::Sealed));
+        assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+    }
+    let conn = Connection::open(&path).unwrap();
+    assert_eq!(integrity(&conn), "ok");
+    assert_eq!(count(&conn), BIG_ROWS + ROUNDS as i64);
+}

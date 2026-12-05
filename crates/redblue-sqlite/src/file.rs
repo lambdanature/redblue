@@ -248,7 +248,7 @@ unsafe fn check_on_open(
         _ => Ok(()),
     }
     // SAFETY: the caller's guarantee
-    .and_then(|()| unsafe { check_shared(sub, options.verify, &path) });
+    .and_then(|()| unsafe { check_shared(sub, &id, options.verify, &path) });
     let checked = match checked {
         Ok(checked) => checked,
         Err(rc) => {
@@ -281,14 +281,17 @@ struct Checked {
     wal: bool,
 }
 
-/// Takes SQLite's `SHARED` lock on `sub`, checks the seal and reads the journal mode from the
-/// header, and unlocks.
+/// Takes SQLite's `SHARED` lock on `sub`, then the seal lock of registered file `id` shared,
+/// checks the seal and reads the journal mode from the header, and unlocks. In WAL mode
+/// SQLite's lock alone does not keep the trailer still: the first write to a `-wal` file cuts
+/// it off and a checkpoint writes the main file, both under `SHARED`.
 ///
 /// # Safety
 ///
 /// `sub` must be an open file object of the root VFS, holding no lock.
 unsafe fn check_shared(
     sub: *mut ffi::sqlite3_file,
+    id: &FileId,
     verify: Verify,
     path: &Path,
 ) -> Result<Checked, c_int> {
@@ -308,10 +311,13 @@ unsafe fn check_shared(
     }
     // SAFETY: the caller's guarantee; sub stays open for the call
     let mut inner = unsafe { InnerFile::new(sub) };
-    let result = check(&mut inner, verify, path).and_then(|sealed| {
-        let wal = is_wal_header(&mut inner).map_err(|_| ffi::SQLITE_IOERR)?;
-        Ok(Checked { sealed, wal })
-    });
+    let result = registry::seal_shared(id)
+        .map_err(|_| ffi::SQLITE_IOERR)
+        .and_then(|_seal| {
+            let sealed = check(&mut inner, verify, path)?;
+            let wal = is_wal_header(&mut inner).map_err(|_| ffi::SQLITE_IOERR)?;
+            Ok(Checked { sealed, wal })
+        });
     // SAFETY: an open file that holds the SHARED lock taken above
     let rc = unsafe { unlock(sub, ffi::SQLITE_LOCK_NONE) };
     let checked = result?;
@@ -369,8 +375,9 @@ fn check(file: &mut InnerFile, verify: Verify, path: &Path) -> Result<bool, c_in
 }
 
 /// Before the first write, truncate or sync through this connection: removes the seal if the
-/// file still has one, so SQLite neither leaves a stale one behind nor writes over it. SQLite
-/// holds its `EXCLUSIVE` lock here, so no other connection reads meanwhile. `SQLITE_OK`, or
+/// file still has one, so SQLite neither leaves a stale one behind nor writes over it, under
+/// the seal lock. In rollback mode SQLite holds its `EXCLUSIVE` lock here; a WAL checkpoint
+/// writes under `SHARED`, so the seal lock keeps other connections' checks off the trailer. `SQLITE_OK`, or
 /// `failed` if inspecting or removing the seal failed.
 ///
 /// # Safety
@@ -409,7 +416,12 @@ unsafe fn seal_on_last_close(
 ) -> CloseOutcome {
     // SAFETY: the caller's guarantee
     let mut inner = unsafe { InnerFile::new(sub) };
-    match redblue::inspect_storage(&mut inner) {
+    // Another process may be cutting the trailer off
+    let inspection = match last.seal_shared() {
+        Ok(_seal) => redblue::inspect_storage(&mut inner),
+        Err(err) => Err(err.into()),
+    };
+    match inspection {
         Ok(Inspection::Sealed { .. }) => return CloseOutcome::StillSealed,
         Ok(_) => {}
         Err(err) => return failed(err),
@@ -665,6 +677,10 @@ unsafe extern "C" fn x_file_size(
     {
         // SAFETY: the shim's methods are installed only while the wrapped file is open
         let mut inner = unsafe { InnerFile::new(wrapped(file)) };
+        // Another connection's first write to the `-wal` file may be cutting the trailer off
+        let Ok(_seal) = registry::seal_shared(&state.id) else {
+            return ffi::SQLITE_IOERR_FSTAT;
+        };
         match redblue::inspect_storage(&mut inner) {
             // The size without the trailer, so SQLite never sees it
             Ok(Inspection::Sealed { content_len }) => {
