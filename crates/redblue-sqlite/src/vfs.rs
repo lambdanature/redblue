@@ -206,10 +206,10 @@ unsafe extern "C" fn x_open(
         );
     }
     // SAFETY: SQLite calls xOpen with the shim's own VFS
-    let verify = unsafe { shim(vfs) }.options.verify;
+    let options = &unsafe { shim(vfs) }.options;
     // SAFETY: SQLite calls xOpen with the shim's VFS and a file object of szOsFile bytes,
     // which os_file_size made room for the shim's part and the root's
-    unsafe { file::open_main(root(vfs), name, file, flags, out_flags, verify) }
+    unsafe { file::open_main(root(vfs), name, file, flags, out_flags, options) }
 }
 
 unsafe extern "C" fn x_delete(

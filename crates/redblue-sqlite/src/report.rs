@@ -39,6 +39,9 @@ pub enum CloseOutcome {
 ///
 /// `None` when no connection in this process has opened the file through the redblue VFS, or
 /// the file cannot be found. Two paths to the same file give the same answer.
+///
+/// It may block while a connection in this process is opening the file and waits for another
+/// process that is sealing it, or while the last close in this process is sealing it.
 pub fn close_outcome(path: impl AsRef<Path>) -> Option<CloseOutcome> {
     crate::registry::last_outcome(path.as_ref())
 }
