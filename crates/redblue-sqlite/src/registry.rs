@@ -8,8 +8,13 @@
 //! An entry's handles are never closed, and entries are never removed. On Unix, closing any
 //! handle to a file drops all of the process's POSIX locks on it, SQLite's included (the
 //! locking trap in ADR-004). Releasing the lock leaves the handle open.
+//!
+//! For WAL files (ADR-005 section 3) the entry also keeps immutable readers and read-write
+//! connections apart: across processes through the reader and writer bytes, and inside this
+//! process, where one handle's locks never conflict with each other, through counts.
 
-use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
+use crate::file::{LOCK_RETRY, LOCK_TIMEOUT};
+use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, WRITER_BYTE};
 use crate::report::CloseOutcome;
 use redblue::{Inspection, Storage};
 use std::collections::HashMap;
@@ -17,6 +22,8 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Instant;
 
 /// A file's identity: device and inode on Unix, volume serial number and file index on
 /// Windows. Stable while the file is open, which the registry's handles make sure of.
@@ -48,6 +55,16 @@ struct Entry {
     rw: Option<CoordLock>,
     /// The connections this process has open on the file.
     count: usize,
+    /// The reader byte, on the active handle: shared while `immutable > 0`, exclusive for a
+    /// moment while a read-write connection opens.
+    reader: Option<CoordLock>,
+    /// The writer byte, on the read-write handle: shared while `writers > 0`. Made on the
+    /// read-only handle when there is no other, for probing only.
+    writer: Option<CoordLock>,
+    /// The immutable connections this process has open on the file.
+    immutable: usize,
+    /// The read-write connections this process has open on the file.
+    writers: usize,
     /// Whether a connection removed the seal since the file was last fully closed.
     seal_removed: bool,
     last_outcome: CloseOutcome,
@@ -58,6 +75,29 @@ impl Entry {
     fn active(&mut self) -> Option<&mut CoordLock> {
         self.rw.as_mut().or(self.ro.as_mut())
     }
+}
+
+/// What a connection is to the registry, for [`release`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Role {
+    /// A read-only connection that takes SQLite's own locks.
+    ReadOnly,
+    /// A read-only connection to a sealed WAL file that SQLite reads as immutable.
+    Immutable,
+    /// A connection that can write.
+    ReadWrite,
+}
+
+/// The lock in `slot`, made anew on `on`'s open of the file for `byte` unless it is already
+/// on that open or holds a lock.
+fn lock_on<'a>(slot: &'a mut Option<CoordLock>, on: &CoordLock, byte: u64) -> &'a mut CoordLock {
+    let keep = slot
+        .as_ref()
+        .is_some_and(|lock| lock.held() != Held::None || lock.same_open(on));
+    if !keep {
+        *slot = Some(on.on_byte(byte));
+    }
+    slot.as_mut().expect("set above")
 }
 
 type Table = HashMap<FileId, Arc<Mutex<Entry>>>;
@@ -78,6 +118,10 @@ fn entry(id: FileId) -> Arc<Mutex<Entry>> {
             ro: None,
             rw: None,
             count: 0,
+            reader: None,
+            writer: None,
+            immutable: 0,
+            writers: 0,
             seal_removed: false,
             last_outcome: CloseOutcome::StillOpen,
         }))
@@ -121,11 +165,74 @@ fn is_read_only_refusal(err: &io::Error) -> bool {
 /// closing connection elsewhere that is sealing the file. Where byte-range locks are not
 /// supported it goes on uncoordinated. A writable connection gets a read-write handle unless
 /// the file cannot be opened for writing.
+///
+/// A writable connection then takes the writer role (ADR-005 section 3): it waits until no
+/// immutable reader has the file open, here or in another process, and holds the writer byte
+/// shared until it closes. `WouldBlock` after [`LOCK_TIMEOUT`], with nothing registered.
 pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
     let id = FileId::of_path(path)?;
     let entry = entry(id);
-    let mut entry = lock(&entry);
+    register(&mut lock(&entry), path, id, writable)?;
+    if !writable {
+        return Ok(id);
+    }
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        let mut guard = lock(&entry);
+        let entry = &mut *guard;
+        let taken = if entry.immutable == 0 {
+            take_writer(entry)
+        } else {
+            Ok(false)
+        };
+        match taken {
+            Ok(true) => return Ok(id),
+            Ok(false) if Instant::now() < deadline => {}
+            Ok(false) => {
+                unregister(entry);
+                return Err(io::Error::new(
+                    io::ErrorKind::WouldBlock,
+                    "an immutable reader has the database file open",
+                ));
+            }
+            Err(err) => {
+                unregister(entry);
+                return Err(err);
+            }
+        }
+        // Lets go of the entry while waiting, so the readers can close
+        drop(guard);
+        thread::sleep(LOCK_RETRY);
+    }
+}
 
+/// Takes the writer role if no other process has an immutable reader open: the reader byte
+/// exclusively for a moment, then the writer byte shared. `Ok(false)` if busy. Without a
+/// read-write handle this process cannot write the file, and without byte-range locks
+/// nothing can be told, so then only the count applies.
+fn take_writer(entry: &mut Entry) -> io::Result<bool> {
+    if entry.writers == 0
+        && let Some(rw) = entry.rw.as_ref()
+    {
+        let reader = lock_on(&mut entry.reader, rw, READER_BYTE);
+        if reader.try_exclusive()? == Acquire::Busy {
+            return Ok(false);
+        }
+        let shared = lock_on(&mut entry.writer, rw, WRITER_BYTE).try_shared();
+        let released = entry.reader.as_mut().map_or(Ok(()), CoordLock::release);
+        // Busy only for the instant a reader elsewhere probes the byte (Windows): try again
+        if shared? == Acquire::Busy {
+            released?;
+            return Ok(false);
+        }
+        released?;
+    }
+    entry.writers += 1;
+    Ok(true)
+}
+
+/// Opens the handles if needed, takes the coordination lock, and counts the connection.
+fn register(entry: &mut Entry, path: &Path, id: FileId, writable: bool) -> io::Result<()> {
     if entry.rw.is_none() && (writable || entry.ro.is_none()) {
         match open_handle(path, id, true) {
             Ok(rw) => entry.rw = Some(rw),
@@ -140,7 +247,6 @@ pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
 
     // Takes the lock on the read-write handle when there is one; a read-only handle that held
     // it lets go after, so the byte stays locked throughout
-    let entry = &mut *entry;
     let first = entry.count == 0;
     let active = entry.active().expect("a handle was opened above");
     if first || active.held() == Held::None {
@@ -154,7 +260,83 @@ pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
         }
     }
     entry.count += 1;
-    Ok(id)
+    Ok(())
+}
+
+/// Undoes [`register`] for a connection that did not open: lets go of the coordination lock
+/// if it was the only one. Leaves the stored outcome alone, since nothing closed.
+fn unregister(entry: &mut Entry) {
+    entry.count = entry.count.saturating_sub(1);
+    if entry.count == 0 {
+        for handle in [entry.rw.as_mut(), entry.ro.as_mut()].into_iter().flatten() {
+            // Nothing to report to: a lock left behind only delays the seal of other processes
+            let _ = handle.release();
+        }
+    }
+}
+
+/// Takes the immutable role for a read-only connection to registered file `id`: `Ok(true)`
+/// if no read-write connection has the file open, here or in another process. Holds the
+/// reader byte shared until [`leave_immutable`] or [`release`]. `Ok(false)` where
+/// byte-range locks are unsupported, since then writers elsewhere cannot be told.
+pub(crate) fn try_immutable(id: &FileId) -> io::Result<bool> {
+    let entry = existing(id).ok_or_else(not_registered)?;
+    let deadline = Instant::now() + LOCK_TIMEOUT;
+    loop {
+        let mut guard = lock(&entry);
+        let entry = &mut *guard;
+        if entry.writers > 0 {
+            return Ok(false);
+        }
+        let active = entry.rw.as_ref().or(entry.ro.as_ref());
+        let active = active.ok_or_else(not_registered)?;
+        // Busy only while a read-write connection elsewhere is opening
+        match lock_on(&mut entry.reader, active, READER_BYTE).try_shared()? {
+            Acquire::Acquired => {}
+            Acquire::Unsupported => return Ok(false),
+            Acquire::Busy if Instant::now() < deadline => {
+                drop(guard);
+                thread::sleep(LOCK_RETRY);
+                continue;
+            }
+            Acquire::Busy => return Ok(false),
+        }
+        // No writer here, so this process holds nothing on the writer byte, and the probe
+        // sees only other processes
+        let probe = lock_on(&mut entry.writer, active, WRITER_BYTE).held_elsewhere();
+        if let Ok(Some(false)) = probe {
+            entry.immutable += 1;
+            return Ok(true);
+        }
+        if entry.immutable == 0
+            && let Some(reader) = entry.reader.as_mut()
+        {
+            reader.release()?;
+        }
+        return probe.map(|_| false);
+    }
+}
+
+/// Undoes [`try_immutable`] for a connection that does not stay immutable.
+pub(crate) fn leave_immutable(id: &FileId) -> io::Result<()> {
+    let entry = existing(id).ok_or_else(not_registered)?;
+    leave_role(&mut lock(&entry), Role::Immutable)
+}
+
+/// Counts a connection of `role` out, and lets go of the reader byte when the last immutable
+/// connection leaves and of the writer byte when the last read-write one does.
+fn leave_role(entry: &mut Entry, role: Role) -> io::Result<()> {
+    let (count, lock) = match role {
+        Role::ReadOnly => return Ok(()),
+        Role::Immutable => (&mut entry.immutable, entry.reader.as_mut()),
+        Role::ReadWrite => (&mut entry.writers, entry.writer.as_mut()),
+    };
+    debug_assert!(*count > 0, "more {role:?} releases than acquires");
+    *count = count.saturating_sub(1);
+    match lock {
+        Some(lock) if *count == 0 => lock.release(),
+        _ => Ok(()),
+    }
 }
 
 /// Removes the seal of registered file `id` if it still has one, through `via`: inspects
@@ -234,14 +416,16 @@ impl LastClose<'_> {
     }
 }
 
-/// Registers a connection closing the file. The last one calls `on_last`, which decides the
-/// outcome, then lets go of the lock (keeping the handles open) and forgets the removed seal.
-/// The outcome is stored for [`close_outcome`](crate::close_outcome) and returned.
+/// Registers a connection of `role` closing the file: counts it out of its role (see
+/// [`leave_immutable`]). The last one calls `on_last`, which decides the outcome, then lets
+/// go of the lock (keeping the handles open) and forgets the removed seal. The outcome is
+/// stored for [`close_outcome`](crate::close_outcome) and returned.
 ///
 /// `on_last` runs with the file's entry locked, so connections opening the file wait for it;
 /// it must not call back into the registry for the same file.
 pub(crate) fn release(
     id: &FileId,
+    role: Role,
     on_last: impl FnOnce(&mut LastClose<'_>) -> CloseOutcome,
 ) -> CloseOutcome {
     let Some(entry) = existing(id) else {
@@ -250,6 +434,7 @@ pub(crate) fn release(
     };
     let mut entry = lock(&entry);
     let entry = &mut *entry;
+    let left = leave_role(entry, role);
     debug_assert!(entry.count > 0, "more releases than acquires");
     entry.count = entry.count.saturating_sub(1);
     if entry.count > 0 {
@@ -267,6 +452,14 @@ pub(crate) fn release(
         };
         on_last(&mut last)
     };
+    if let Err(err) = left
+        && !matches!(outcome, CloseOutcome::Failed { .. })
+    {
+        outcome = CloseOutcome::Failed {
+            kind: err.kind(),
+            message: format!("could not release the reader or writer byte: {err}"),
+        };
+    }
     for handle in [entry.rw.as_mut(), entry.ro.as_mut()].into_iter().flatten() {
         if let Err(err) = handle.release()
             && !matches!(outcome, CloseOutcome::Failed { .. })
@@ -412,7 +605,10 @@ mod sys {
 
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
-    use super::{FileId, acquire, existing, release, remove_seal, remove_seal_via_handle};
+    use super::{
+        FileId, Role, acquire, existing, leave_immutable, release, remove_seal,
+        remove_seal_via_handle, try_immutable,
+    };
     use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
     use crate::report::{CloseOutcome, close_outcome};
     use std::fs::{File, OpenOptions};
@@ -431,8 +627,8 @@ mod tests {
     }
 
     /// Releases, failing the test if this was the last connection.
-    fn release_not_last(id: &FileId) -> CloseOutcome {
-        release(id, |_| panic!("not the last connection"))
+    fn release_not_last(id: &FileId, role: Role) -> CloseOutcome {
+        release(id, role, |_| panic!("not the last connection"))
     }
 
     #[cfg(unix)]
@@ -445,9 +641,15 @@ mod tests {
         let b = acquire(&link, true).unwrap();
         assert_eq!(a, b);
         assert_eq!(count(&a), 2);
-        assert_eq!(release_not_last(&b), CloseOutcome::StillOpen);
+        assert_eq!(
+            release_not_last(&b, Role::ReadWrite),
+            CloseOutcome::StillOpen
+        );
         assert_eq!(close_outcome(&link), Some(CloseOutcome::StillOpen));
-        assert_eq!(release(&a, |_| CloseOutcome::Sealed), CloseOutcome::Sealed);
+        assert_eq!(
+            release(&a, Role::ReadWrite, |_| CloseOutcome::Sealed),
+            CloseOutcome::Sealed
+        );
         assert_eq!(close_outcome(&path), Some(CloseOutcome::Sealed));
         assert_eq!(close_outcome(&link), Some(CloseOutcome::Sealed));
     }
@@ -460,11 +662,17 @@ mod tests {
             .map(|writable| acquire(&path, writable).unwrap())
             .collect();
         assert_eq!(count(&ids[0]), 3);
-        assert_eq!(release_not_last(&ids[0]), CloseOutcome::StillOpen);
-        assert_eq!(release_not_last(&ids[1]), CloseOutcome::StillOpen);
+        assert_eq!(
+            release_not_last(&ids[0], Role::ReadWrite),
+            CloseOutcome::StillOpen
+        );
+        assert_eq!(
+            release_not_last(&ids[1], Role::ReadOnly),
+            CloseOutcome::StillOpen
+        );
         assert_eq!(close_outcome(&path), Some(CloseOutcome::StillOpen));
         let mut called = false;
-        let outcome = release(&ids[2], |_| {
+        let outcome = release(&ids[2], Role::ReadWrite, |_| {
             called = true;
             CloseOutcome::NotRequested
         });
@@ -483,13 +691,13 @@ mod tests {
         let b = acquire(&path, true).unwrap();
         remove_seal_via_handle(&b).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"content");
-        release_not_last(&b);
-        release(&a, |last| {
+        release_not_last(&b, Role::ReadWrite);
+        release(&a, Role::ReadWrite, |last| {
             assert!(last.seal_removed);
             CloseOutcome::Sealed
         });
         let c = acquire(&path, true).unwrap();
-        release(&c, |last| {
+        release(&c, Role::ReadWrite, |last| {
             assert!(!last.seal_removed);
             CloseOutcome::StillSealed
         });
@@ -504,7 +712,7 @@ mod tests {
         remove_seal(&id, &mut &file).unwrap();
         remove_seal_via_handle(&id).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"content");
-        release(&id, |last| {
+        release(&id, Role::ReadWrite, |last| {
             assert!(!last.seal_removed);
             CloseOutcome::NotRequested
         });
@@ -520,7 +728,7 @@ mod tests {
         };
         let mut other = open();
         assert_eq!(other.try_shared().unwrap(), Acquire::Acquired);
-        let outcome = release(&id, |last| {
+        let outcome = release(&id, Role::ReadWrite, |last| {
             assert_eq!(last.try_exclusive().unwrap(), Acquire::Busy);
             CloseOutcome::SkippedOtherHandlesOpen
         });
@@ -531,7 +739,7 @@ mod tests {
 
         // And with nobody else, the last close gets it exclusively
         let id = acquire(&path, true).unwrap();
-        release(&id, |last| {
+        release(&id, Role::ReadWrite, |last| {
             assert_eq!(last.try_exclusive().unwrap(), Acquire::Acquired);
             CloseOutcome::Sealed
         });
@@ -548,7 +756,7 @@ mod tests {
             assert!(entry.ro.is_none());
             assert_eq!(entry.rw.as_ref().unwrap().held(), Held::Shared);
         }
-        release(&id, |_| CloseOutcome::NotRequested);
+        release(&id, Role::ReadOnly, |_| CloseOutcome::NotRequested);
     }
 
     #[cfg(unix)]
@@ -570,8 +778,8 @@ mod tests {
             assert_eq!(entry.rw.as_ref().unwrap().held(), Held::Shared);
             assert_eq!(entry.ro.as_ref().unwrap().held(), Held::None);
         }
-        release_not_last(&ro);
-        release(&rw, |_| CloseOutcome::NotRequested);
+        release_not_last(&ro, Role::ReadOnly);
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         let entry = entry.lock().unwrap();
         assert_eq!(entry.rw.as_ref().unwrap().held(), Held::None);
     }
@@ -593,12 +801,12 @@ mod tests {
         let id = acquire(&path, true).unwrap();
         let open = handles_on(&path);
         assert_eq!(open, 1);
-        release(&id, |_| CloseOutcome::NotRequested);
+        release(&id, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(handles_on(&path), open);
         // Opening again reuses the kept handle
         let id = acquire(&path, true).unwrap();
         assert_eq!(handles_on(&path), open);
-        release(&id, |_| CloseOutcome::NotRequested);
+        release(&id, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(handles_on(&path), open);
     }
 
@@ -624,12 +832,59 @@ mod tests {
         }
         let again = acquire(&path, true).unwrap();
         assert_eq!(count(&id), 2);
-        release_not_last(&again);
-        release(&id, |last| {
+        release_not_last(&again, Role::ReadWrite);
+        release(&id, Role::ReadWrite, |last| {
             assert!(last.read_only);
             CloseOutcome::SkippedReadOnly
         });
         assert_eq!(close_outcome(&path), Some(CloseOutcome::SkippedReadOnly));
+    }
+
+    fn roles(id: &FileId) -> (usize, usize, Option<Held>, Option<Held>) {
+        let entry = existing(id).unwrap();
+        let entry = entry.lock().unwrap();
+        let held = |lock: &Option<CoordLock>| lock.as_ref().map(CoordLock::held);
+        (
+            entry.immutable,
+            entry.writers,
+            held(&entry.reader),
+            held(&entry.writer),
+        )
+    }
+
+    #[test]
+    fn immutable_and_writer_roles_exclude_each_other() {
+        let (_dir, path) = scratch();
+        let rw = acquire(&path, true).unwrap();
+        assert_eq!(roles(&rw), (0, 1, Some(Held::None), Some(Held::Shared)));
+        let ro = acquire(&path, false).unwrap();
+        assert!(!try_immutable(&ro).unwrap());
+        release_not_last(&ro, Role::ReadOnly);
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+        assert_eq!(roles(&rw), (0, 0, Some(Held::None), Some(Held::None)));
+
+        let ro = acquire(&path, false).unwrap();
+        assert!(try_immutable(&ro).unwrap());
+        assert!(try_immutable(&ro).unwrap());
+        assert_eq!(roles(&ro), (2, 0, Some(Held::Shared), Some(Held::None)));
+        leave_immutable(&ro).unwrap();
+        assert_eq!(roles(&ro), (1, 0, Some(Held::Shared), Some(Held::None)));
+        release(&ro, Role::Immutable, |_| CloseOutcome::StillSealed);
+        assert_eq!(roles(&ro), (0, 0, Some(Held::None), Some(Held::None)));
+    }
+
+    #[test]
+    fn writer_gives_up_on_immutable_reader_and_unregisters() {
+        let (_dir, path) = scratch();
+        let ro = acquire(&path, false).unwrap();
+        assert!(try_immutable(&ro).unwrap());
+        let err = acquire(&path, true).expect_err("the writer got in");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(count(&ro), 1);
+        assert_eq!(roles(&ro), (1, 0, Some(Held::Shared), Some(Held::None)));
+        release(&ro, Role::Immutable, |_| CloseOutcome::StillSealed);
+        let rw = acquire(&path, true).unwrap();
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
     }
 
     #[test]

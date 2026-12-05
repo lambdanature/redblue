@@ -78,6 +78,16 @@ impl CoordLock {
         &self.file
     }
 
+    /// A lock on `byte` of the same open of the file, holding nothing yet.
+    pub(crate) fn on_byte(&self, byte: u64) -> Self {
+        Self::new(Arc::clone(&self.file), byte)
+    }
+
+    /// Whether `other` is on the same open of the file.
+    pub(crate) fn same_open(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.file, &other.file)
+    }
+
     /// Whether another open file description (another handle on Windows) holds the byte in
     /// any mode. `None` where locks are unsupported.
     ///
