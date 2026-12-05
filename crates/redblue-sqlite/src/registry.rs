@@ -9,7 +9,7 @@
 //! handle to a file drops all of the process's POSIX locks on it, SQLite's included (the
 //! locking trap in ADR-004). Releasing the lock leaves the handle open.
 
-use crate::lock::{Acquire, CoordLock, Held};
+use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
 use crate::report::CloseOutcome;
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -95,7 +95,7 @@ static STRAYS: Mutex<Vec<File>> = Mutex::new(Vec::new());
 fn open_handle(path: &Path, id: FileId, write: bool) -> io::Result<CoordLock> {
     let file = OpenOptions::new().read(true).write(write).open(path)?;
     match FileId::of_file(&file) {
-        Ok(found) if found == id => Ok(CoordLock::new(file)),
+        Ok(found) if found == id => Ok(CoordLock::new(Arc::new(file), COORD_BYTE)),
         found => {
             lock(&STRAYS).push(file);
             found?;
@@ -363,10 +363,11 @@ mod sys {
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
     use super::{FileId, acquire, existing, note_seal_removed, release};
-    use crate::lock::{Acquire, CoordLock, Held};
+    use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held};
     use crate::report::{CloseOutcome, close_outcome};
     use std::fs::{File, OpenOptions};
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     fn scratch() -> (tempfile::TempDir, PathBuf) {
         let dir = tempfile::tempdir().unwrap();
@@ -447,7 +448,7 @@ mod tests {
         let id = acquire(&path, true).unwrap();
         let open = || {
             let file = OpenOptions::new().read(true).write(true).open(&path);
-            CoordLock::new(file.unwrap())
+            CoordLock::new(Arc::new(file.unwrap()), COORD_BYTE)
         };
         let mut other = open();
         assert_eq!(other.try_shared().unwrap(), Acquire::Acquired);
