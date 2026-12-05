@@ -216,4 +216,4 @@ open is coarser but predictable, and matches redblue-redb.
 4. [x] Stale seal next to a non-empty `-wal` (section 4).
 5. [x] Reader and writer bytes, and immutable read-only connections.
 6. [x] Close path for WAL files (section 5).
-7. [ ] README and ADR-004 updates; then release `redblue-sqlite` 0.2.0.
+7. [x] README and ADR-004 updates; then release `redblue-sqlite` 0.2.0.
