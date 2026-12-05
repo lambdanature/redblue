@@ -168,10 +168,10 @@ for the life of the process**:
 - **Locks are per handle, not per process:** open file description locks
   on Linux and macOS, `LockFileEx` on Windows, as in redblue-redb, so
   they don't mix with SQLite's own POSIX locks.
-- **Read-only first:** the handle is opened read-only when the first
-  connection is read-only. A later writable connection to the same file
-  opens a writable handle as well (an exclusive lock needs one), and that
-  one is kept open too.
+- **Read-write first:** the coordination handle opens read-write when the
+  file allows it, and read-only only as a fallback. So there is one handle
+  in the common case. A writable connection on a file whose handle had to
+  be read-only cannot take the exclusive lock and gets `SkippedReadOnly`.
 
 **Cost:** one or two file handles per distinct database file, held until
 the process exits, even after the database is closed. Fine for
@@ -230,6 +230,29 @@ The same VFS, built as a loadable extension that any language could use.
 - A second integration shows which parts of redblue-redb (verify options,
   close report, locking) belong in a shared crate.
 
+## Implementation notes
+
+What changed from the decision above while building it:
+
+- The core `redblue` crate gained a `Storage` trait and `*_storage`
+  functions (0.2.1), so sealing goes through SQLite's own file object.
+- The size is detected on each `xFileSize` until the connection has seen
+  the file unsealed, not cached at open.
+- Verifying on open holds SQLite's `SHARED` lock. Sealing on close holds
+  `EXCLUSIVE`, which also keeps stock-SQLite writers out while hashing.
+- `PRAGMA journal_mode=WAL` is refused in `xFileControl`. Switching first
+  and failing later left the file unopenable. The refusal to open a `-wal`
+  file stays as a backstop.
+- Section 6's "Read-only first" bullet is replaced (see above): the
+  coordination handle is read-write when possible.
+- New outcomes `StillSealed` and `SkippedReadOnly`. `close_outcome(path)`
+  replaces a report returned by a constructor. There is no manual
+  `seal(path)` in this version.
+- The lock code is copied from redblue-redb, to be shared later.
+- A second connection opened on the same thread while the first holds
+  SQLite's `PENDING` or `EXCLUSIVE` lock waits up to 5 s, then fails with
+  `SQLITE_BUSY`.
+
 ## Action Items
 
 1. [x] Spike: stock SQLite with a sealed file (#12).
@@ -237,8 +260,8 @@ The same VFS, built as a loadable extension that any language could use.
        life of the process (section 6).
 2a. [x] `sqlite-plugin` or `libsqlite3-sys`: `libsqlite3-sys`, following
        `cksumvfs.c` (section 1).
-3. [ ] Pin stock SQLite's behaviour with tests, like
+3. [x] Pin stock SQLite's behaviour with tests, like
        `stock_redb_extra_bytes.rs`.
-4. [ ] Implement the shim for rollback-journal databases, test-first, with
+4. [x] Implement the shim for rollback-journal databases, test-first, with
        CI on Linux, macOS and Windows.
 5. [ ] WAL mode (open question 1).
