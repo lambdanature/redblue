@@ -21,12 +21,13 @@ use redblue::{Inspection, Status, Storage};
 
 use crate::inner::InnerFile;
 use crate::lock::Acquire;
-use crate::registry::{self, FileId, LastClose};
+use crate::registry::{self, FileId, LastClose, Role};
 use crate::{CloseOutcome, Options, Verify};
 
-/// How long opening waits for SQLite's `SHARED` lock to check the seal, and how often it tries.
-const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
-const LOCK_RETRY: Duration = Duration::from_millis(10);
+/// How long opening waits for SQLite's `SHARED` lock to check the seal, or for the reader byte,
+/// and how often it tries.
+pub(crate) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const LOCK_RETRY: Duration = Duration::from_millis(10);
 
 /// The shim's part of a main database file. SQLite sees it as an `sqlite3_file`, so `base`
 /// must come first.
@@ -45,6 +46,9 @@ struct MainState {
     path: PathBuf,
     /// Whether the wrapped file was opened for writing.
     writable: bool,
+    /// What the connection is to the registry; `Immutable` makes SQLite read the file as
+    /// immutable (ADR-005 section 3).
+    role: Role,
     /// Whether to seal the file on close even if no seal was removed.
     seal_on_close: bool,
     /// Whether this connection has seen the file without a seal. Until then, the file's end
@@ -207,7 +211,11 @@ pub(crate) fn path_of(name: &CStr) -> Option<PathBuf> {
 
 /// Registers the open main file `sub` and checks its seal as `options` say, holding SQLite's
 /// `SHARED` lock so no SQLite writer changes it meanwhile. Fails with a SQLite result code,
-/// having let go of the registration.
+/// having let go of the registration; `SQLITE_BUSY` if a writable connection waited too long
+/// for immutable readers to close.
+///
+/// A read-only connection stays immutable if it could take the role and the file is sealed,
+/// in WAL mode, and has no stale seal (ADR-005 sections 3 and 4).
 ///
 /// # Safety
 ///
@@ -219,25 +227,62 @@ unsafe fn check_on_open(
     options: &Options,
 ) -> Result<MainState, c_int> {
     let path = path_of(name).ok_or(ffi::SQLITE_CANTOPEN)?;
-    let id = registry::acquire(&path, writable).map_err(|_| ffi::SQLITE_IOERR)?;
+    let id = registry::acquire(&path, writable).map_err(|err| match err.kind() {
+        io::ErrorKind::WouldBlock => ffi::SQLITE_BUSY,
+        _ => ffi::SQLITE_IOERR,
+    })?;
+    let mut role = if writable {
+        Role::ReadWrite
+    } else {
+        Role::ReadOnly
+    };
+    let checked = match role {
+        Role::ReadOnly => match registry::try_immutable(&id) {
+            Ok(true) => {
+                role = Role::Immutable;
+                Ok(())
+            }
+            Ok(false) => Ok(()),
+            Err(_) => Err(ffi::SQLITE_IOERR),
+        },
+        _ => Ok(()),
+    }
     // SAFETY: the caller's guarantee
-    match unsafe { check_shared(sub, options.verify, &path) } {
-        Ok(sealed) => Ok(MainState {
-            id,
-            path,
-            writable,
-            seal_on_close: options.seal_on_close,
-            seen_unsealed: !sealed,
-        }),
+    .and_then(|()| unsafe { check_shared(sub, options.verify, &path) });
+    let checked = match checked {
+        Ok(checked) => checked,
         Err(rc) => {
-            registry::release(&id, |_| CloseOutcome::NotRequested);
-            Err(rc)
+            registry::release(&id, role, |_| CloseOutcome::NotRequested);
+            return Err(rc);
+        }
+    };
+    if role == Role::Immutable && !(checked.sealed && checked.wal && !wal_has_frames(&path)) {
+        role = Role::ReadOnly;
+        if registry::leave_immutable(&id).is_err() {
+            registry::release(&id, role, |_| CloseOutcome::NotRequested);
+            return Err(ffi::SQLITE_IOERR);
         }
     }
+    Ok(MainState {
+        id,
+        path,
+        writable,
+        role,
+        seal_on_close: options.seal_on_close,
+        seen_unsealed: !checked.sealed,
+    })
 }
 
-/// Takes SQLite's `SHARED` lock on `sub`, checks the seal, and unlocks. `Ok(true)` if the file
-/// is sealed.
+/// What [`check_shared`] found.
+struct Checked {
+    /// Whether the file is sealed.
+    sealed: bool,
+    /// Whether the header says WAL mode: bytes 18 and 19 are 2.
+    wal: bool,
+}
+
+/// Takes SQLite's `SHARED` lock on `sub`, checks the seal and reads the journal mode from the
+/// header, and unlocks.
 ///
 /// # Safety
 ///
@@ -246,7 +291,7 @@ unsafe fn check_shared(
     sub: *mut ffi::sqlite3_file,
     verify: Verify,
     path: &Path,
-) -> Result<bool, c_int> {
+) -> Result<Checked, c_int> {
     // SAFETY: the caller's guarantee
     let methods = unsafe { &*(*sub).pMethods };
     let (Some(lock), Some(unlock)) = (methods.xLock, methods.xUnlock) else {
@@ -262,14 +307,29 @@ unsafe fn check_shared(
         }
     }
     // SAFETY: the caller's guarantee; sub stays open for the call
-    let result = check(&mut unsafe { InnerFile::new(sub) }, verify, path);
+    let mut inner = unsafe { InnerFile::new(sub) };
+    let result = check(&mut inner, verify, path).and_then(|sealed| {
+        let wal = is_wal_header(&mut inner).map_err(|_| ffi::SQLITE_IOERR)?;
+        Ok(Checked { sealed, wal })
+    });
     // SAFETY: an open file that holds the SHARED lock taken above
     let rc = unsafe { unlock(sub, ffi::SQLITE_LOCK_NONE) };
-    let sealed = result?;
+    let checked = result?;
     if rc != ffi::SQLITE_OK {
         return Err(rc);
     }
-    Ok(sealed)
+    Ok(checked)
+}
+
+/// Whether the database header says WAL mode: bytes 18 and 19 (write and read version) are 2.
+/// A file too short for a header is not in WAL mode.
+fn is_wal_header(file: &mut InnerFile) -> io::Result<bool> {
+    if file.len()? < 20 {
+        return Ok(false);
+    }
+    let mut versions = [0; 2];
+    file.read_exact_at(&mut versions, 18)?;
+    Ok(versions == [2, 2])
 }
 
 /// Inspects the file's end and applies `verify`, as redblue-redb does: whether the file is
@@ -527,7 +587,7 @@ unsafe extern "C" fn x_close(file: *mut ffi::sqlite3_file) -> c_int {
         // SAFETY: the shim's methods are installed only while the wrapped file is open, and it
         // stays open until the wrapped xClose below
         let sub = unsafe { wrapped(file) };
-        registry::release(&state.id, |last| {
+        registry::release(&state.id, state.role, |last| {
             // SAFETY: sub is open, and SQLite makes no other call on it while closing
             unsafe { seal_on_last_close(sub, &state, last) }
         });
@@ -647,7 +707,16 @@ unsafe extern "C" fn x_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
 }
 
 unsafe extern "C" fn x_device_characteristics(file: *mut ffi::sqlite3_file) -> c_int {
-    delegate!(file, 1, xDeviceCharacteristics, 0)
+    let characteristics = delegate!(file, 1, xDeviceCharacteristics, 0);
+    // SAFETY: SQLite calls xDeviceCharacteristics on a file the shim opened, one call at a time
+    let shim = unsafe { shim_mut(file) };
+    match shim.state.as_deref() {
+        // No locks, -wal or -shm: the reader byte keeps writers out (ADR-005 section 3)
+        Some(state) if state.role == Role::Immutable => {
+            characteristics | ffi::SQLITE_IOCAP_IMMUTABLE
+        }
+        _ => characteristics,
+    }
 }
 
 unsafe extern "C" fn x_shm_map(
