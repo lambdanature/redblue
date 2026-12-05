@@ -79,9 +79,17 @@ impl CoordLock {
     }
 
     /// Whether another open file description (another handle on Windows) holds the byte in
-    /// any mode; the lock's own holds do not count. `None` where locks are unsupported. Takes
-    /// nothing, so it works on a file open read-only.
+    /// any mode. `None` where locks are unsupported.
+    ///
+    /// Call it only on a lock that holds nothing. On Unix the probe takes nothing and works on
+    /// a file open read-only. On Windows it takes the byte exclusively for an instant, which
+    /// conflicts with this handle's own locks too, so it would report them as held elsewhere.
     pub(crate) fn held_elsewhere(&self) -> io::Result<Option<bool>> {
+        debug_assert_eq!(
+            self.state,
+            Held::None,
+            "probe only from a lock that holds nothing"
+        );
         match sys::held_elsewhere(&self.file, self.byte) {
             Ok(held) => Ok(Some(held)),
             Err(err) if sys::is_unsupported(&err) => Ok(None),
@@ -525,8 +533,8 @@ mod sys {
     }
 
     /// Whether another handle holds the byte in any mode: an exclusive lock is tried and, if
-    /// taken, let go again at once. The handle's own locks do not conflict with it, and the
-    /// unlock releases the exclusive lock just taken, before any of the handle's own.
+    /// taken, let go again at once. The handle's own shared or exclusive lock on the byte
+    /// would conflict with it, so the caller must hold nothing.
     pub(super) fn held_elsewhere(file: &File, byte: u64) -> io::Result<bool> {
         if try_lock(file, byte, true)? {
             unlock(file, byte)?;
@@ -789,10 +797,11 @@ mod tests {
     }
 
     #[test]
-    fn held_elsewhere_ignores_own_handle() {
+    fn held_elsewhere_after_release() {
         let (_dir, path) = scratch();
         let mut a = on(&path, WRITER_BYTE);
         assert_eq!(a.try_shared().unwrap(), Acquire::Acquired);
+        a.release().unwrap();
         assert_eq!(a.held_elsewhere().unwrap(), Some(false));
     }
 
