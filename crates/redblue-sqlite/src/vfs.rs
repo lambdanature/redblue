@@ -187,8 +187,9 @@ unsafe extern "C" fn x_open(
     out_flags: *mut c_int,
 ) -> c_int {
     if flags & ffi::SQLITE_OPEN_WAL != 0 {
-        // Rollback journal only (ADR-004 section 5). SQLite expects no methods after a failed
-        // open, so it does not close the file
+        // Rollback journal only (ADR-004 section 5). The main file already refuses the switch
+        // to WAL (file.rs); this catches any way around it. SQLite expects no methods after a
+        // failed open, so it does not close the file
         // SAFETY: SQLite passes a file object of szOsFile bytes
         unsafe { (*file).pMethods = ptr::null() };
         return ffi::SQLITE_CANTOPEN;

@@ -24,7 +24,8 @@
 //! # }
 //! ```
 //!
-//! Only databases in rollback-journal mode are supported: the VFS refuses to open WAL files.
+//! Only databases in rollback-journal mode are supported: `PRAGMA journal_mode = WAL` fails,
+//! and the VFS refuses to open WAL files.
 //!
 //! The VFS depends only on `libsqlite3-sys`, so it works with any SQLite wrapper built on it,
 //! not only rusqlite.

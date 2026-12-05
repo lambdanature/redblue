@@ -6,7 +6,7 @@
 //! [`WRAPPED_OFFSET`]. Files other than main databases are opened by the wrapped VFS
 //! directly into the whole allocation and never see these methods.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::ptr;
 
 use libsqlite3_sys as ffi;
@@ -195,7 +195,48 @@ unsafe extern "C" fn x_file_control(
     op: c_int,
     arg: *mut c_void,
 ) -> c_int {
+    // SAFETY: for SQLITE_FCNTL_PRAGMA, SQLite passes an array of three C strings
+    if op == ffi::SQLITE_FCNTL_PRAGMA && unsafe { is_switch_to_wal(arg.cast()) } {
+        return refuse_wal(arg.cast());
+    }
     delegate!(file, 1, xFileControl, ffi::SQLITE_NOTFOUND, op, arg)
+}
+
+/// The message a refused switch to WAL mode fails with.
+const WAL_REFUSED: &CStr = c"redblue-sqlite supports only rollback journal modes, not WAL";
+
+/// Whether the pragma in `args` (an `SQLITE_FCNTL_PRAGMA` argument: result slot, name,
+/// value or null) sets `journal_mode` to WAL. SQLite has already stripped the schema and
+/// dequoted the value.
+///
+/// Refusing the pragma itself matters: once SQLite has switched, it has written WAL mode into
+/// the header, and the shim's refusal to open the `-wal` file would come too late
+/// (ADR-004 section 5).
+///
+/// # Safety
+///
+/// `args` must point to the three entries SQLite passes with `SQLITE_FCNTL_PRAGMA`.
+unsafe fn is_switch_to_wal(args: *mut *mut c_char) -> bool {
+    // SAFETY: the caller's guarantee; name is never null, value is null for a query
+    let (name, value) = unsafe { (*args.add(1), *args.add(2)) };
+    if name.is_null() || value.is_null() {
+        return false;
+    }
+    // SAFETY: both are NUL-terminated strings owned by SQLite for the call
+    let (name, value) = unsafe { (CStr::from_ptr(name), CStr::from_ptr(value)) };
+    name.to_bytes().eq_ignore_ascii_case(b"journal_mode")
+        && value.to_bytes().eq_ignore_ascii_case(b"wal")
+}
+
+/// Fails the pragma in `args` with [`WAL_REFUSED`], as `SQLITE_FCNTL_PRAGMA` documents: an
+/// error code, and the message in the result slot, allocated by SQLite.
+fn refuse_wal(args: *mut *mut c_char) -> c_int {
+    // SAFETY: "%s" with one C string argument; SQLite frees the result with sqlite3_free
+    let message = unsafe { ffi::sqlite3_mprintf(c"%s".as_ptr(), WAL_REFUSED.as_ptr()) };
+    // SAFETY: args comes from SQLITE_FCNTL_PRAGMA, whose first entry is the result slot,
+    // null on entry
+    unsafe { *args = message };
+    ffi::SQLITE_ERROR
 }
 
 unsafe extern "C" fn x_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
