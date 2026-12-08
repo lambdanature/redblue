@@ -721,6 +721,16 @@ unsafe extern "C" fn x_file_control(
     op: c_int,
     arg: *mut c_void,
 ) -> c_int {
+    // With a chunk size set, the default VFS grows the file on a size hint, before any
+    // xWrite. The trailer would then sit inside the file, where it no longer counts as a seal,
+    // so the seal must come off first (the pager sends the hint before writing pages)
+    if op == ffi::SQLITE_FCNTL_SIZE_HINT {
+        // SAFETY: SQLite calls xFileControl on a file the shim opened, one call at a time
+        let rc = unsafe { remove_seal_before_write(file, ffi::SQLITE_IOERR_WRITE) };
+        if rc != ffi::SQLITE_OK {
+            return rc;
+        }
+    }
     delegate!(file, 1, xFileControl, ffi::SQLITE_NOTFOUND, op, arg)
 }
 

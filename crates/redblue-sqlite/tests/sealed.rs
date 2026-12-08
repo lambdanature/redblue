@@ -201,3 +201,43 @@ fn idle_connection_sees_write_after_trailer_removed() {
     assert_eq!(count(&a), ROWS + 500);
     assert_eq!(integrity(&a), "ok");
 }
+
+/// Sets SQLite's chunk size on the main file of `conn`.
+fn set_chunk_size(conn: &Connection, bytes: std::ffi::c_int) {
+    let mut bytes = bytes;
+    // SAFETY: a valid connection handle, a NUL-terminated schema name and an int argument, as
+    // SQLITE_FCNTL_CHUNK_SIZE expects
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_CHUNK_SIZE,
+            (&raw mut bytes).cast(),
+        )
+    };
+    assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+}
+
+#[test]
+fn chunk_size_growth_removes_and_restores_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_sealed_db(dir.path());
+    let conn = open(&path);
+    set_chunk_size(&conn, 1 << 20);
+    let tx = conn.unchecked_transaction().unwrap();
+    for i in 0..2000 {
+        tx.execute("INSERT INTO t (v) VALUES (?1)", [format!("more {i}")])
+            .unwrap();
+    }
+    tx.commit().unwrap();
+    assert_eq!(count(&conn), ROWS + 2000);
+    drop(conn);
+    assert_eq!(
+        redblue_sqlite::close_outcome(&path),
+        Some(redblue_sqlite::CloseOutcome::Sealed)
+    );
+    assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+    let conn = open(&path);
+    assert_eq!(count(&conn), ROWS + 2000);
+    assert_eq!(integrity(&conn), "ok");
+}
