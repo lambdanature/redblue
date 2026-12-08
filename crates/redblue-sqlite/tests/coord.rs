@@ -52,6 +52,17 @@ fn make_sealed_db(dir: &Path) -> PathBuf {
     path
 }
 
+/// A child process that is killed if the test ends before it exits on its own, so a failed
+/// assert never leaves it holding the database.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs this test binary's test `name` as a child with `CHILD_ENV` set to `path`.
 fn child(name: &str, path: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -95,12 +106,14 @@ fn holding_child() {
 fn other_process_keeps_file_unsealed() {
     let dir = tempfile::tempdir().unwrap();
     let path = make_sealed_db(dir.path());
-    let mut holder = child("holding_child", &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(holder.stdout.take().unwrap()).lines();
+    let mut holder = Reaped(
+        child("holding_child", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(holder.0.stdout.take().unwrap()).lines();
     assert!(
         // libtest prints the test's name on the same line
         lines.any(|line| line.unwrap().ends_with(READY)),
@@ -116,8 +129,8 @@ fn other_process_keeps_file_unsealed() {
     );
     assert_eq!(redblue::verify(&path).unwrap(), Status::NotSealed);
 
-    drop(holder.stdin.take());
-    assert!(holder.wait().unwrap().success());
+    drop(holder.0.stdin.take());
+    assert!(holder.0.wait().unwrap().success());
 
     // No connection in this process removed a seal since, so nothing asks for one
     drop(open(&path));

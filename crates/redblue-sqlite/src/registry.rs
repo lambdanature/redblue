@@ -911,6 +911,16 @@ mod tests {
         let id = acquire(&path, true).unwrap();
         let file = File::open(&path).unwrap();
         remove_seal(&id, &mut &file).unwrap();
+        // Closing another open of the file keeps the registry's locks, which are open file
+        // description locks; SQLite's own POSIX locks would not survive it (the lock module)
+        drop(file);
+        {
+            let entry = existing(&id).unwrap();
+            assert_eq!(
+                entry.lock().unwrap().rw.as_ref().unwrap().held(),
+                Held::Shared
+            );
+        }
         remove_seal_via_handle(&id).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"content");
         release(&id, Role::ReadWrite, |last| {
