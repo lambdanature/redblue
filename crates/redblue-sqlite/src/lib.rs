@@ -43,7 +43,8 @@
 //! database file does in rollback-journal mode (ADR-005). A read-only connection to a sealed
 //! WAL file opens immutable (no `-wal` or `-shm`, so it works on read-only media), and
 //! read-write opens wait up to 5 seconds while such connections are open. A file with a
-//! persistent `-wal` is never sealed on close.
+//! persistent `-wal` is never sealed on close; [`close_outcome`] reports
+//! [`CloseOutcome::SkippedPersistentWal`] when the closing connection kept it.
 //!
 //! The VFS depends only on `libsqlite3-sys`, so it works with any SQLite wrapper built on it,
 //! not only rusqlite.

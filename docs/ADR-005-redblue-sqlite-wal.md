@@ -167,6 +167,9 @@ open is coarser but predictable, and matches redblue-redb.
   now caught on open by section 4.
 - Applications with persistent WAL (`SQLITE_FCNTL_PERSIST_WAL`) keep a
   non-empty `-wal` after close, so their files are never sealed on close.
+  The closing connection reports `SkippedPersistentWal` if it turned
+  persistent WAL on itself (issue #19); a `-wal` kept by another process
+  looks like a crash and reports `SkippedUncleanShutdown`.
 
 ## Open questions
 

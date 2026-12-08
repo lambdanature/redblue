@@ -55,6 +55,9 @@ struct MainState {
     /// is inspected whenever its size matters: another connection may remove the seal while
     /// this one is idle. Nothing seals the file while this connection has it open.
     seen_unsealed: bool,
+    /// Whether this connection turned on persistent WAL, so its `-wal` file stays after a
+    /// clean close.
+    persist_wal: bool,
 }
 
 /// Where the wrapped file object starts, after the larger of the shim's two file structs,
@@ -270,6 +273,7 @@ unsafe fn check_on_open(
         role,
         seal_on_close: options.seal_on_close,
         seen_unsealed: !checked.sealed,
+        persist_wal: false,
     })
 }
 
@@ -457,7 +461,7 @@ unsafe fn seal_on_last_close(
         }
     }
     // SAFETY: the caller's guarantee
-    unsafe { seal_exclusive(sub, &state.path) }
+    unsafe { seal_exclusive(sub, &state.path, state.persist_wal) }
 }
 
 /// Seals `sub` holding SQLite's `EXCLUSIVE` lock, so no SQLite connection elsewhere reads or
@@ -467,7 +471,11 @@ unsafe fn seal_on_last_close(
 /// # Safety
 ///
 /// `sub` must be an open wrapped file holding no SQLite lock.
-unsafe fn seal_exclusive(sub: *mut ffi::sqlite3_file, path: &Path) -> CloseOutcome {
+unsafe fn seal_exclusive(
+    sub: *mut ffi::sqlite3_file,
+    path: &Path,
+    persist_wal: bool,
+) -> CloseOutcome {
     // SAFETY: the caller's guarantee
     let methods = unsafe { &*(*sub).pMethods };
     let (Some(lock), Some(unlock)) = (methods.xLock, methods.xUnlock) else {
@@ -499,6 +507,10 @@ unsafe fn seal_exclusive(sub: *mut ffi::sqlite3_file, path: &Path) -> CloseOutco
         // EXCLUSIVE held nobody can start one, so look again: sealing now would leave a seal
         // next to a hot journal.
         if unclean_shutdown(path) {
+            // This connection's own `-wal`, kept on purpose, unless a rollback journal is hot
+            if persist_wal && !hot_journal(path) {
+                return CloseOutcome::SkippedPersistentWal;
+            }
             return CloseOutcome::SkippedUncleanShutdown;
         }
         // SAFETY: the caller's guarantee; sub stays open for the call
@@ -731,7 +743,19 @@ unsafe extern "C" fn x_file_control(
             return rc;
         }
     }
-    delegate!(file, 1, xFileControl, ffi::SQLITE_NOTFOUND, op, arg)
+    let rc = delegate!(file, 1, xFileControl, ffi::SQLITE_NOTFOUND, op, arg);
+    if op == ffi::SQLITE_FCNTL_PERSIST_WAL && rc == ffi::SQLITE_OK {
+        // SAFETY: SQLITE_FCNTL_PERSIST_WAL takes an int, which holds the setting after the
+        // call whether it set or queried it
+        let on = unsafe { *arg.cast::<c_int>() };
+        // SAFETY: SQLite calls xFileControl on a file the shim opened, one call at a time
+        if on >= 0
+            && let Some(state) = unsafe { shim_mut(file) }.state.as_deref_mut()
+        {
+            state.persist_wal = on != 0;
+        }
+    }
+    rc
 }
 
 unsafe extern "C" fn x_sector_size(file: *mut ffi::sqlite3_file) -> c_int {

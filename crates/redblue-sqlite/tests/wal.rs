@@ -410,3 +410,36 @@ fn verify_on_open_while_wal_writer_unseals() {
     assert_eq!(integrity(&conn), "ok");
     assert_eq!(count(&conn), BIG_ROWS + ROUNDS as i64);
 }
+
+/// Turns on SQLite's persistent WAL for the main file of `conn`: `-wal` stays after close.
+fn persist_wal(conn: &Connection) {
+    let mut on: std::ffi::c_int = 1;
+    // SAFETY: a valid connection handle, a NUL-terminated schema name and an int argument, as
+    // SQLITE_FCNTL_PERSIST_WAL expects
+    let rc = unsafe {
+        rusqlite::ffi::sqlite3_file_control(
+            conn.handle(),
+            c"main".as_ptr(),
+            rusqlite::ffi::SQLITE_FCNTL_PERSIST_WAL,
+            (&raw mut on).cast(),
+        )
+    };
+    assert_eq!(rc, rusqlite::ffi::SQLITE_OK);
+}
+
+#[test]
+fn persistent_wal_close_reports_persistent_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = make_sealed_wal_db(dir.path());
+    let conn = open(&path);
+    persist_wal(&conn);
+    insert(&conn, "new");
+    drop(conn);
+    assert!(std::fs::metadata(sibling(&path, "-wal")).unwrap().len() > 0);
+    assert_eq!(
+        close_outcome(&path),
+        Some(CloseOutcome::SkippedPersistentWal)
+    );
+    assert_eq!(redblue::verify(&path).unwrap(), Status::NotSealed);
+    assert_eq!(stock_count(&path), ROWS + 1);
+}

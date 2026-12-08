@@ -251,7 +251,9 @@ Limits:
   file is open (in this or another process), a read-write open waits up to
   5 seconds, then fails with `SQLITE_BUSY`.
 - **Persistent WAL never seals.** With `SQLITE_FCNTL_PERSIST_WAL` the `-wal`
-  file stays after close, so the file is not sealed on close.
+  file stays after close, so the file is not sealed on close. `close_outcome`
+  reports `SkippedPersistentWal`, or `SkippedUncleanShutdown` when another
+  process kept the `-wal`.
 - **Stock SQLite leaves stale seals.** A write through plain SQLite, without
   the VFS, keeps the old trailer or cuts it off. `verify` then says corrupt
   or not sealed although the data is fine. `Verify::Require` then refuses to
