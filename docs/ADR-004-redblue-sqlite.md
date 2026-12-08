@@ -111,8 +111,10 @@ through. For the main file:
 - **Size:** reports the length without the trailer, so SQLite sees exactly
   the bytes it wrote.
 - **First write:** before the first write, truncate or sync reaches the
-  file, it cuts the trailer off. Afterwards the file is plain SQLite, so a
-  crash leaves it unsealed, never with a stale seal.
+  file, it cuts the trailer off. So does a size hint
+  (`SQLITE_FCNTL_SIZE_HINT`), which grows the file when a chunk size is set.
+  Afterwards the file is plain SQLite, so a crash leaves it unsealed, never
+  with a stale seal.
 - **Close:** reseals if it should and safely can (section 4).
 
 All trailer reads and writes go through the wrapped file handle that
