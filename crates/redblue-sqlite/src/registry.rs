@@ -69,7 +69,8 @@ struct Entry {
     writers: usize,
     /// The seal lock, which guards the trailer.
     seal: Arc<SealLock>,
-    last_outcome: CloseOutcome,
+    /// The outcome of the last close, once one closed.
+    last_outcome: Option<CloseOutcome>,
 }
 
 impl Entry {
@@ -267,7 +268,7 @@ fn entry(id: FileId) -> Arc<Mutex<Entry>> {
             immutable: 0,
             writers: 0,
             seal: Arc::new(SealLock::new()),
-            last_outcome: CloseOutcome::StillOpen,
+            last_outcome: None,
         }))
     }))
 }
@@ -363,13 +364,18 @@ fn take_writer(entry: &mut Entry) -> io::Result<bool> {
             return Ok(false);
         }
         let shared = lock_on(&mut entry.writer, rw, WRITER_BYTE).try_shared();
-        let released = entry.reader.as_mut().map_or(Ok(()), CoordLock::release);
+        if let Err(err) = entry.reader.as_mut().map_or(Ok(()), CoordLock::release) {
+            // The writer byte held with no writer counted would keep immutable readers
+            // elsewhere out until this process exits
+            if let (Ok(Acquire::Acquired), Some(writer)) = (&shared, entry.writer.as_mut()) {
+                let _ = writer.release();
+            }
+            return Err(err);
+        }
         // Busy only for the instant a reader elsewhere probes the byte (Windows): try again
         if shared? == Acquire::Busy {
-            released?;
             return Ok(false);
         }
-        released?;
     }
     entry.writers += 1;
     Ok(true)
@@ -412,8 +418,16 @@ fn register(entry: &mut Entry, path: &Path, id: FileId, writable: bool) -> io::R
 fn unregister(entry: &mut Entry) {
     entry.count = entry.count.saturating_sub(1);
     if entry.count == 0 {
-        for handle in [entry.rw.as_mut(), entry.ro.as_mut()].into_iter().flatten() {
-            // Nothing to report to: a lock left behind only delays the seal of other processes
+        // Nothing to report to. A coordination lock left behind delays the seal of other
+        // processes; a reader or writer byte left behind keeps their writers or immutable
+        // readers out until the next connection here lets it go or this process exits
+        let handles = [
+            &mut entry.rw,
+            &mut entry.ro,
+            &mut entry.reader,
+            &mut entry.writer,
+        ];
+        for handle in handles.into_iter().flatten() {
             let _ = handle.release();
         }
     }
@@ -617,7 +631,6 @@ pub(crate) fn release(
     debug_assert!(entry.count > 0, "more releases than acquires");
     entry.count = entry.count.saturating_sub(1);
     if entry.count > 0 {
-        entry.last_outcome = CloseOutcome::StillOpen;
         return CloseOutcome::StillOpen;
     }
 
@@ -652,15 +665,20 @@ pub(crate) fn release(
         }
     }
     entry.seal.removed.store(false, Ordering::SeqCst);
-    entry.last_outcome = outcome.clone();
+    entry.last_outcome = Some(outcome.clone());
     outcome
 }
 
-/// The outcome stored for the file at `path`; `None` if it never had an entry.
+/// `StillOpen` while connections have the file at `path` open, else the outcome stored by
+/// the last close; `None` if no connection opened it.
 pub(crate) fn last_outcome(path: &Path) -> Option<CloseOutcome> {
     let id = FileId::of_path(path).ok()?;
     let entry = existing(&id)?;
-    Some(lock(&entry).last_outcome.clone())
+    let entry = lock(&entry);
+    if entry.count > 0 {
+        return Some(CloseOutcome::StillOpen);
+    }
+    entry.last_outcome.clone()
 }
 
 #[cfg(unix)]
@@ -790,7 +808,7 @@ mod tests {
         FileId, Role, SealLock, acquire, existing, leave_immutable, release, remove_seal,
         remove_seal_via_handle, try_immutable,
     };
-    use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, SEAL_BYTE};
+    use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, SEAL_BYTE, WRITER_BYTE};
     use crate::report::{CloseOutcome, close_outcome};
     use std::fs::{File, OpenOptions};
     use std::path::PathBuf;
@@ -1137,5 +1155,65 @@ mod tests {
         let (dir, path) = scratch();
         assert_eq!(close_outcome(&path), None);
         assert_eq!(close_outcome(dir.path().join("missing")), None);
+    }
+
+    /// Holds `byte` shared through a separate open of the file, as another process would.
+    fn held_elsewhere_shared(path: &std::path::Path, byte: u64) -> CoordLock {
+        let file = OpenOptions::new().read(true).write(true).open(path);
+        let mut lock = CoordLock::new(Arc::new(file.unwrap()), byte);
+        assert_eq!(lock.try_shared().unwrap(), Acquire::Acquired);
+        lock
+    }
+
+    #[test]
+    fn timed_out_writer_leaves_no_outcome() {
+        let (_dir, path) = scratch();
+        let _reader = held_elsewhere_shared(&path, READER_BYTE);
+        let err = acquire(&path, true).expect_err("the writer got in");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(close_outcome(&path), None);
+    }
+
+    #[test]
+    fn timed_out_writer_keeps_the_earlier_outcome() {
+        let (_dir, path) = scratch();
+        let rw = acquire(&path, true).unwrap();
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+        let _reader = held_elsewhere_shared(&path, READER_BYTE);
+        acquire(&path, true).expect_err("the writer got in");
+        assert_eq!(close_outcome(&path), Some(CloseOutcome::NotRequested));
+    }
+
+    #[test]
+    fn failed_reader_unlock_lets_the_writer_byte_go() {
+        let (_dir, path) = scratch();
+        crate::lock::fail_unlock(Some(READER_BYTE));
+        let err = acquire(&path, true).expect_err("the open succeeded");
+        crate::lock::fail_unlock(None);
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        let id = FileId::of_path(&path).unwrap();
+        assert_eq!(count(&id), 0);
+        let (_, writers, _, writer) = roles(&id);
+        assert_eq!((writers, writer), (0, Some(Held::None)));
+        // Once unlocking works again, the next writer clears the stuck reader byte
+        let rw = acquire(&path, true).unwrap();
+        assert_eq!(roles(&rw), (0, 1, Some(Held::None), Some(Held::Shared)));
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+    }
+
+    #[test]
+    fn failed_writer_unlock_is_reported_and_recovers() {
+        let (_dir, path) = scratch();
+        let rw = acquire(&path, true).unwrap();
+        crate::lock::fail_unlock(Some(WRITER_BYTE));
+        let outcome = release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+        crate::lock::fail_unlock(None);
+        assert!(
+            matches!(&outcome, CloseOutcome::Failed { message, .. } if message.contains("writer byte")),
+            "{outcome:?}"
+        );
+        let rw = acquire(&path, true).unwrap();
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+        assert_eq!(roles(&rw), (0, 0, Some(Held::None), Some(Held::None)));
     }
 }

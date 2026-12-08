@@ -208,6 +208,10 @@ impl CoordLock {
     /// Lets go of the lock. Without one, does nothing.
     pub(crate) fn release(&mut self) -> io::Result<()> {
         if self.state != Held::None {
+            #[cfg(test)]
+            if FAIL_UNLOCK.get() == Some(self.byte) {
+                return Err(io::Error::other("unlock failed (test)"));
+            }
             sys::unlock(&self.file, self.byte)?;
             self.state = Held::None;
         }
@@ -226,6 +230,18 @@ impl CoordLock {
             Err(err) => Err(err),
         }
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The byte whose unlock fails on this thread, for tests of the error paths.
+    static FAIL_UNLOCK: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
+/// Makes unlocking `byte` fail on this thread, or with `None` work again.
+#[cfg(test)]
+pub(crate) fn fail_unlock(byte: Option<u64>) {
+    FAIL_UNLOCK.set(byte);
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
