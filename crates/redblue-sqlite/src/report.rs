@@ -19,6 +19,11 @@ pub enum CloseOutcome {
     /// SQLite did not shut down cleanly (a hot journal is left beside the file), so the file
     /// was left unsealed.
     SkippedUncleanShutdown,
+    /// The closing connection turned on persistent WAL (`SQLITE_FCNTL_PERSIST_WAL`), so the
+    /// `-wal` file stays beside the database with data the seal could not cover, and the file
+    /// was left unsealed. A `-wal` kept by a connection in another process cannot be told
+    /// from a crash and reports [`SkippedUncleanShutdown`](Self::SkippedUncleanShutdown).
+    SkippedPersistentWal,
     /// Connections in other processes had the file open, so the file was left unsealed. Seal
     /// it later with `redblue seal` once they have closed.
     SkippedOtherHandlesOpen,
