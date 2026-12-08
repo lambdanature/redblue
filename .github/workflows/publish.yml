@@ -1,0 +1,71 @@
+name: Publish
+
+# Publishes one crate to crates.io when its release tag is pushed, such as
+# redblue-sqlite-v0.2.1. Uses crates.io trusted publishing, so GitHub stores
+# no crates.io token. See docs/ADR-006-publish-from-ci.md.
+
+on:
+  push:
+    tags: ['*-v[0-9]*']
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  publish:
+    name: publish ${{ github.ref_name }}
+    runs-on: ubuntu-latest
+    # Required reviewers on this environment approve each publish
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # actions/checkout can't fetch SHA-256 repositories
+      # (https://github.com/actions/checkout/issues/1843), so check out by hand.
+      # main is fetched too, to check that the tag is on it.
+      - name: Check out
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --no-tags origin "$GITHUB_SHA" main:refs/remotes/origin/main
+          git checkout --detach "$GITHUB_SHA"
+
+      - name: Check the tag
+        id: tag
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          crate="${TAG%-v*}"
+          version="${TAG##*-v}"
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$TAG is not on main"
+            exit 1
+          fi
+          manifest=$(cargo metadata --no-deps --format-version 1 |
+            jq -r --arg c "$crate" '.packages[] | select(.name == $c) | .version')
+          if [ -z "$manifest" ]; then
+            echo "::error::no crate named $crate in the workspace"
+            exit 1
+          fi
+          if [ "$manifest" != "$version" ]; then
+            echo "::error::$TAG says $version, but $crate's Cargo.toml says $manifest"
+            exit 1
+          fi
+          echo "crate=$crate" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Test
+        run: cargo test -p "${{ steps.tag.outputs.crate }}"
+
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+
+      - name: Publish
+        run: cargo publish -p "${{ steps.tag.outputs.crate }}"
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
