@@ -4,7 +4,8 @@
 **Date:** 2026-12-05
 **Deciders:** Michael Wildpaner ([@lambdanature](https://github.com/lambdanature))
 **Issue:** [#12](https://github.com/lambdanature/redblue/issues/12)
-**Builds on:** [ADR-001](ADR-001-redblue-core-design.md) (trailer format, `redblue` core library), [ADR-002](ADR-002-redblue-redb.md) (the same job for redb)
+**Builds on:** [ADR-001](ADR-001-redblue-core-design.md) (trailer format, `redblue` core
+library), [ADR-002](ADR-002-redblue-redb.md) (the same job for redb)
 
 ## Context
 
@@ -64,7 +65,7 @@ second handle for its coordination lock and closes it on close; doing
 that next to SQLite could silently drop SQLite's locks and let two
 writers corrupt the database.
 
-## Decision (proposed)
+## Decision
 
 ### 1. Crate
 
@@ -146,7 +147,8 @@ bytes 18 and 19 are 1). A writable open of a WAL database fails with a
 clear error. Read-only opens of WAL databases work if the user opts into
 `immutable`. WAL support is a later step (open question 1).
 
-Superseded by [ADR-005](ADR-005-redblue-sqlite-wal.md): WAL mode is supported from redblue-sqlite 0.2.0.
+Superseded by [ADR-005](ADR-005-redblue-sqlite-wal.md): WAL mode is supported from
+redblue-sqlite 0.2.0.
 
 ### 6. Coordinating connections
 
@@ -195,7 +197,7 @@ misses other processes.)
 
 ## Options Considered
 
-### A. A shim VFS crate (proposed)
+### A. A shim VFS crate
 
 As above.
 
@@ -254,7 +256,9 @@ What changed from the decision above while building it:
   `EXCLUSIVE`, which also keeps stock-SQLite writers out while hashing.
 - `PRAGMA journal_mode=WAL` is refused in `xFileControl`. Switching first
   and failing later left the file unopenable. The refusal to open a `-wal`
-  file stays as a backstop. Superseded by [ADR-005](ADR-005-redblue-sqlite-wal.md): WAL mode is supported from redblue-sqlite 0.2.0.
+  file stays as a backstop. Superseded by
+  [ADR-005](ADR-005-redblue-sqlite-wal.md): WAL mode is supported from
+  redblue-sqlite 0.2.0.
 - Section 6's "Read-only first" bullet is replaced (see above): the
   coordination handle is read-write when possible.
 - New outcomes `StillSealed` and `SkippedReadOnly`. `close_outcome(path)`
