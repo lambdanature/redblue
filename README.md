@@ -270,6 +270,20 @@ Limits:
 - Forking or changing the formats of the storage systems we integrate with.
 - Mandatory verification on open.
 
+## Releasing
+
+Each crate is released on its own, from `main`:
+
+1. Bump the crate's version in its `Cargo.toml` and merge that to `main`.
+2. Tag the merged commit as `<crate>-v<version>`, such as
+   `redblue-sqlite-v0.2.1`, and push the tag.
+3. Approve the "Publish" run in GitHub Actions. It checks the tag, runs the
+   crate's tests and publishes it to crates.io.
+
+A crate that needs a new version of another goes after it: push the tags in
+that order and approve each run once the one before it has finished. See
+[ADR-006](docs/ADR-006-publish-from-ci.md).
+
 ## Author
 
 Michael Wildpaner ([@lambdanature](https://github.com/lambdanature))

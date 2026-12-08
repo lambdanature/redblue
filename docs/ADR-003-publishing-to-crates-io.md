@@ -112,4 +112,4 @@ changelogs, and publishes when they are merged.
 1. [x] Add the metadata, drop `publish = false`, update the README status.
 2. [x] `cargo publish --workspace --dry-run` passes.
 3. [x] Owner publishes by hand and pushes the three tags.
-4. [ ] CI publishing (#9).
+4. [x] CI publishing (#9): see [ADR-006](ADR-006-publish-from-ci.md).
