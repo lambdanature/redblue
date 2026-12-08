@@ -108,6 +108,17 @@ fn assert_busy(result: rusqlite::Result<Connection>) {
     );
 }
 
+/// A child process that is killed if the test ends before it exits on its own, so a failed
+/// assert never leaves it holding the database.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs this test binary's test `name` as a child with `CHILD_ENV` set to `path`.
 fn child(name: &str, path: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -121,14 +132,22 @@ fn child(name: &str, path: &Path) -> Command {
 #[test]
 fn sealed_wal_reads_on_read_only_dir() {
     use std::os::unix::fs::PermissionsExt;
+    /// Makes the directory writable again when the test ends, even by a panic, so it can be
+    /// removed.
+    struct Writable<'a>(&'a Path);
+    impl Drop for Writable<'_> {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(self.0, std::fs::Permissions::from_mode(0o755));
+        }
+    }
+
     let dir = tempfile::tempdir().unwrap();
     let path = make_sealed_db(dir.path(), "WAL");
-    let mode = |mode| std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(mode));
-    mode(0o555).unwrap();
+    let _writable = Writable(dir.path());
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
     let probe = dir.path().join("probe");
     if std::fs::File::create(&probe).is_ok() {
         std::fs::remove_file(&probe).unwrap();
-        mode(0o755).unwrap();
         println!("skipped: the directory is still writable after chmod 0555 (running as root?)");
         return;
     }
@@ -137,7 +156,6 @@ fn sealed_wal_reads_on_read_only_dir() {
     let rows = count(&conn);
     drop(conn);
     let names = names_in(dir.path());
-    mode(0o755).unwrap();
     assert_eq!(rows, ROWS);
     assert_eq!(names, ["db.sqlite"]);
     assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
@@ -193,12 +211,14 @@ fn immutable_child() {
 fn read_write_open_waits_for_reader_in_other_process() {
     let dir = tempfile::tempdir().unwrap();
     let path = make_sealed_db(dir.path(), "WAL");
-    let mut holder = child("immutable_child", &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(holder.stdout.take().unwrap()).lines();
+    let mut holder = Reaped(
+        child("immutable_child", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(holder.0.stdout.take().unwrap()).lines();
     assert!(
         // libtest prints the test's name on the same line
         lines.any(|line| line.unwrap().ends_with(READY)),
@@ -207,8 +227,8 @@ fn read_write_open_waits_for_reader_in_other_process() {
 
     assert_busy(open_rw(&path));
 
-    drop(holder.stdin.take());
-    assert!(holder.wait().unwrap().success());
+    drop(holder.0.stdin.take());
+    assert!(holder.0.wait().unwrap().success());
     let conn = open_rw(&path).unwrap();
     assert_eq!(count(&conn), ROWS);
 }

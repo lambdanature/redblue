@@ -225,6 +225,17 @@ fn soc_vfs() -> &'static str {
     "rb-wal-soc"
 }
 
+/// A child process that is killed if the test ends before it exits on its own, so a failed
+/// assert never leaves it holding the database.
+struct Reaped(std::process::Child);
+
+impl Drop for Reaped {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// Runs this test binary's test `name` as a child with `CHILD_ENV` set to `path`.
 fn child(name: &str, path: &Path) -> Command {
     let mut command = Command::new(std::env::current_exe().unwrap());
@@ -255,12 +266,14 @@ fn wal_holding_child() {
 fn wal_left_by_other_process_reports_other_handles() {
     let dir = tempfile::tempdir().unwrap();
     let path = make_sealed_wal_db(dir.path());
-    let mut holder = child("wal_holding_child", &path)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut lines = BufReader::new(holder.stdout.take().unwrap()).lines();
+    let mut holder = Reaped(
+        child("wal_holding_child", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(holder.0.stdout.take().unwrap()).lines();
     assert!(
         // libtest prints the test's name on the same line
         lines.any(|line| line.unwrap().ends_with(READY)),
@@ -277,8 +290,8 @@ fn wal_left_by_other_process_reports_other_handles() {
     );
     assert_eq!(redblue::verify(&path).unwrap(), Status::NotSealed);
 
-    drop(holder.stdin.take());
-    assert!(holder.wait().unwrap().success());
+    drop(holder.0.stdin.take());
+    assert!(holder.0.wait().unwrap().success());
 }
 
 /// The child of `crash_in_wal_mode_then_clean_close_reseals`: writes in WAL mode and exits
@@ -442,4 +455,111 @@ fn persistent_wal_close_reports_persistent_wal() {
     );
     assert_eq!(redblue::verify(&path).unwrap(), Status::NotSealed);
     assert_eq!(stock_count(&path), ROWS + 1);
+}
+
+/// Flips the byte at `offset` of the file at `path`.
+fn flip_byte(path: &Path, offset: u64) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let offset = usize::try_from(offset).unwrap();
+    bytes[offset] ^= 0xff;
+    std::fs::write(path, bytes).unwrap();
+}
+
+#[test]
+fn stale_seal_is_not_verified() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stock) = stale_seal_db(dir.path());
+    // A byte of the trailer's digest (bytes 48 to 16 from the end): verifying now fails
+    let len = std::fs::metadata(&path).unwrap().len();
+    flip_byte(&path, len - 40);
+    assert_eq!(redblue::verify(&path).unwrap(), Status::Corrupt);
+    let conn = open(&path);
+    assert_eq!(count(&conn), ROWS + 1);
+    assert_eq!(integrity(&conn), "ok");
+    drop(conn);
+    drop(stock);
+}
+
+fn skip_vfs() -> &'static str {
+    let mut options = Options::default();
+    options.verify = Verify::Skip;
+    register_as("rb-wal-skip", options).unwrap();
+    "rb-wal-skip"
+}
+
+#[test]
+fn stale_seal_opens_when_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stock) = stale_seal_db(dir.path());
+    let conn =
+        Connection::open_with_flags_and_vfs(&path, OpenFlags::default(), skip_vfs()).unwrap();
+    assert_eq!(count(&conn), ROWS + 1);
+    insert(&conn, "skipped");
+    conn.query_row("PRAGMA wal_checkpoint", [], |_| Ok(()))
+        .unwrap();
+    assert_eq!(integrity(&conn), "ok");
+    drop(conn);
+    drop(stock);
+    assert_eq!(stock_count(&path), ROWS + 2);
+}
+
+/// What the stale-seal child prints once it has opened the database.
+const OPENED: &str = "child: opened";
+
+/// The child of `two_processes_write_past_a_stale_seal`: opens the database through the VFS,
+/// waits for a line on stdin, writes, and keeps the database open until its stdin closes.
+/// Does nothing unless run as a child.
+#[test]
+fn stale_seal_writer_child() {
+    let Some(path) = std::env::var_os(CHILD_ENV) else {
+        return;
+    };
+    let conn = open(Path::new(&path));
+    println!("{OPENED}");
+    std::io::stdout().flush().unwrap();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).unwrap();
+    insert(&conn, "from the child");
+    println!("{READY}");
+    std::io::stdout().flush().unwrap();
+    while std::io::stdin().read_line(&mut line).unwrap() > 0 {}
+    drop(conn);
+}
+
+#[test]
+fn two_processes_write_past_a_stale_seal() {
+    let dir = tempfile::tempdir().unwrap();
+    let (path, stock) = stale_seal_db(dir.path());
+    let mut writer = Reaped(
+        child("stale_seal_writer_child", &path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut lines = BufReader::new(writer.0.stdout.take().unwrap()).lines();
+    // libtest prints the test's name on the same line
+    let mut wait_for = |marker: &str| {
+        assert!(
+            lines.any(|line| line.unwrap().ends_with(marker)),
+            "the child never printed {marker:?}"
+        );
+    };
+    wait_for(OPENED);
+    let conn = open(&path);
+    // Both processes write past the stale trailer at about the same time: one cuts it off, the
+    // other must find it gone. Too coarse to catch the race the seal lock prevents; the seal
+    // byte tests in the registry cover that
+    writeln!(writer.0.stdin.as_mut().unwrap(), "go").unwrap();
+    insert(&conn, "from the parent");
+    wait_for(READY);
+    conn.query_row("PRAGMA wal_checkpoint", [], |_| Ok(()))
+        .unwrap();
+    assert_eq!(integrity(&conn), "ok");
+    assert_eq!(count(&conn), ROWS + 3);
+    drop(writer.0.stdin.take());
+    assert!(writer.0.wait().unwrap().success());
+    drop(conn);
+    drop(stock);
+    assert_eq!(stock_count(&path), ROWS + 3);
 }
