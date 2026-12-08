@@ -23,7 +23,10 @@ pub(crate) struct WalFile {
     base: ffi::sqlite3_file,
     /// The main database file's entry in the registry; `None` if SQLite named no main file.
     main: Option<FileId>,
-    /// Whether the main file's seal was seen to, before this file's first write.
+    /// Whether the main file's seal was seen to, before this file's first write. Never reset:
+    /// while this file is open, so is the main file in this process, and its coordination lock
+    /// keeps other processes from sealing it again. This process seals it only at the last
+    /// close, after SQLite has closed this file.
     checked: bool,
 }
 

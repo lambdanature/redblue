@@ -119,6 +119,17 @@ unsafe fn shim_mut<'a>(file: *mut ffi::sqlite3_file) -> &'a mut ShimFile {
     unsafe { &mut *file.cast::<ShimFile>() }
 }
 
+/// The shim's part of `file`, for reading only.
+///
+/// # Safety
+///
+/// `file` must hold a [`ShimFile`] written by [`open_main`] and not yet dropped, with no
+/// mutable reference to it alive.
+unsafe fn shim_ref<'a>(file: *mut ffi::sqlite3_file) -> &'a ShimFile {
+    // SAFETY: the caller's guarantee
+    unsafe { &*file.cast::<ShimFile>() }
+}
+
 /// Opens main database file `name` with the root VFS into the wrapped part of `file`. A named
 /// file is then registered and its seal checked as `options` say.
 ///
@@ -234,38 +245,14 @@ unsafe fn check_on_open(
         io::ErrorKind::WouldBlock => ffi::SQLITE_BUSY,
         _ => ffi::SQLITE_IOERR,
     })?;
-    let mut role = if writable {
-        Role::ReadWrite
-    } else {
-        Role::ReadOnly
-    };
-    let checked = match role {
-        Role::ReadOnly => match registry::try_immutable(&id) {
-            Ok(true) => {
-                role = Role::Immutable;
-                Ok(())
-            }
-            Ok(false) => Ok(()),
-            Err(_) => Err(ffi::SQLITE_IOERR),
-        },
-        _ => Ok(()),
-    }
     // SAFETY: the caller's guarantee
-    .and_then(|()| unsafe { check_shared(sub, &id, options.verify, &path) });
-    let checked = match checked {
-        Ok(checked) => checked,
-        Err(rc) => {
+    let (role, checked) = match unsafe { take_role(sub, &id, &path, writable, options.verify) } {
+        Ok(found) => found,
+        Err((role, rc)) => {
             registry::release(&id, role, |_| CloseOutcome::NotRequested);
             return Err(rc);
         }
     };
-    if role == Role::Immutable && !(checked.sealed && checked.wal && !wal_has_frames(&path)) {
-        role = Role::ReadOnly;
-        if registry::leave_immutable(&id).is_err() {
-            registry::release(&id, role, |_| CloseOutcome::NotRequested);
-            return Err(ffi::SQLITE_IOERR);
-        }
-    }
     Ok(MainState {
         id,
         path,
@@ -275,6 +262,43 @@ unsafe fn check_on_open(
         seen_unsealed: !checked.sealed,
         persist_wal: false,
     })
+}
+
+/// Picks the role of a new connection to registered file `id` and checks its seal (see
+/// [`check_on_open`]). Returns the role and what the check found, or, on failure, the role
+/// to release the registration with and a SQLite result code.
+///
+/// # Safety
+///
+/// `sub` must be an open file object of the root VFS, holding no lock.
+unsafe fn take_role(
+    sub: *mut ffi::sqlite3_file,
+    id: &FileId,
+    path: &Path,
+    writable: bool,
+    verify: Verify,
+) -> Result<(Role, Checked), (Role, c_int)> {
+    let mut role = if writable {
+        Role::ReadWrite
+    } else {
+        Role::ReadOnly
+    };
+    // A read-only connection asks for the immutable role first
+    if role == Role::ReadOnly {
+        match registry::try_immutable(id) {
+            Ok(true) => role = Role::Immutable,
+            Ok(false) => {}
+            Err(_) => return Err((role, ffi::SQLITE_IOERR)),
+        }
+    }
+    // SAFETY: the caller's guarantee
+    let checked = unsafe { check_shared(sub, id, verify, path) }.map_err(|rc| (role, rc))?;
+    // It keeps that role only if the file is sealed, in WAL mode and has no stale seal
+    if role == Role::Immutable && !(checked.sealed && checked.wal && !wal_has_frames(path)) {
+        role = Role::ReadOnly;
+        registry::leave_immutable(id).map_err(|_| (role, ffi::SQLITE_IOERR))?;
+    }
+    Ok((role, checked))
 }
 
 /// What [`check_shared`] found.
@@ -381,8 +405,8 @@ fn check(file: &mut InnerFile, verify: Verify, path: &Path) -> Result<bool, c_in
 /// Before the first write, truncate or sync through this connection: removes the seal if the
 /// file still has one, so SQLite neither leaves a stale one behind nor writes over it, under
 /// the seal lock. In rollback mode SQLite holds its `EXCLUSIVE` lock here; a WAL checkpoint
-/// writes under `SHARED`, so the seal lock keeps other connections' checks off the trailer. `SQLITE_OK`, or
-/// `failed` if inspecting or removing the seal failed.
+/// writes under `SHARED`, so the seal lock keeps other connections' checks off the trailer.
+/// `SQLITE_OK`, or `failed` if inspecting or removing the seal failed.
 ///
 /// # Safety
 ///
@@ -408,7 +432,8 @@ unsafe fn remove_seal_before_write(file: *mut ffi::sqlite3_file, failed: c_int) 
 /// What the last connection in this process to close a file does with the seal
 /// (ADR-004 section 4): reseals the file if this process removed its seal, or
 /// `seal_on_close` asks for one, and the close was clean, this connection can write and
-/// nothing else has the file open. Never waits.
+/// nothing else has the file open. Waits only for the seal lock, while another process cuts
+/// the trailer off; never for the other locks.
 ///
 /// # Safety
 ///
@@ -766,7 +791,7 @@ unsafe extern "C" fn x_sector_size(file: *mut ffi::sqlite3_file) -> c_int {
 unsafe extern "C" fn x_device_characteristics(file: *mut ffi::sqlite3_file) -> c_int {
     let characteristics = delegate!(file, 1, xDeviceCharacteristics, 0);
     // SAFETY: SQLite calls xDeviceCharacteristics on a file the shim opened, one call at a time
-    let shim = unsafe { shim_mut(file) };
+    let shim = unsafe { shim_ref(file) };
     match shim.state.as_deref() {
         // No locks, -wal or -shm: the reader byte keeps writers out (ADR-005 section 3)
         Some(state) if state.role == Role::Immutable => {
