@@ -28,4 +28,12 @@ pub struct Options {
     /// Also seal a file on close that was not sealed when opened. Hashing reads the whole
     /// file. Default: off.
     pub seal_on_close: bool,
+    /// Let only one process at a time have a file open for writing. A read-write open while
+    /// another process has the file open for writing then fails at once with `SQLITE_BUSY`,
+    /// and [`open_refusal`](crate::open_refusal) says
+    /// [`OtherWriter`](crate::OpenRefusal::OtherWriter). Read-write connections inside one
+    /// process share the role and are all allowed; read-only connections are not affected.
+    /// Where the file system has no byte-range locks, writers are not kept apart. Default:
+    /// off. See DRAFT-36-redblue-sqlite-single-writer.
+    pub single_writer: bool,
 }

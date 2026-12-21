@@ -39,6 +39,10 @@
 //! holds SQLite's `PENDING` or `EXCLUSIVE` lock (while it commits a write, or in an
 //! exclusive transaction) waits the full 5 seconds and then fails.
 //!
+//! With [`Options::single_writer`] only one process at a time can have a file open for
+//! writing: another process's read-write open fails at once with `SQLITE_BUSY`, and
+//! [`open_refusal`] tells that apart from other reasons.
+//!
 //! WAL mode works too: a write to the `-wal` file removes the seal first, as a write to the
 //! database file does in rollback-journal mode (ADR-005). A read-only connection to a sealed
 //! WAL file opens immutable (no `-wal` or `-shm`, so it works on read-only media), and
@@ -62,5 +66,5 @@ mod wal;
 
 pub use error::Error;
 pub use options::{Options, Verify};
-pub use report::{CloseOutcome, close_outcome};
+pub use report::{CloseOutcome, OpenRefusal, close_outcome, open_refusal};
 pub use vfs::{VFS_NAME, register, register_as};

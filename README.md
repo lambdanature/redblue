@@ -220,6 +220,11 @@ on `libsqlite3-sys`, such as rusqlite.
   leaves the file unsealed, never with an old seal.
 - **Verifying on open:** a sealed file is checked by default; you can skip
   the check or require a valid seal, as with redb.
+- **One writer at a time (optional):** with `single_writer` on, only one
+  process can have the file open for writing. Another process's read-write
+  open fails at once with `SQLITE_BUSY`, and `open_refusal(path)` says
+  `OtherWriter`. Connections inside one process, and read-only connections,
+  are not affected.
 - **Sealing on close:** when the last connection in the process closes
   cleanly, the file is sealed again if a connection in this
   process removed its seal (or if `seal_on_close` is on). If another process
