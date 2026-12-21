@@ -168,13 +168,13 @@
 //! file unsealed and reports [`CloseOutcome::SkippedOtherHandlesOpen`]. [`seal`] never waits
 //! either and returns [`Error::Busy`].
 //!
-//! Where byte-range locks are unavailable (platforms other than Linux, the Apple platforms
-//! and Windows, such as FreeBSD, or file systems that refuse them), handles lock the whole
-//! file instead on Unix, as redb does there: a reader shared, a writer exclusively from
-//! construction until it has sealed on close. A writer and a reader then exclude each other as
-//! above. Where whole-file locks are refused too, and on Windows, handles go on uncoordinated,
-//! as redb does; [`CloseReport::coordinated`] says so. That is safe in redb's default
-//! `ExclusiveWriter` mode, and redb refuses the shared modes there.
+//! On Unix platforms without byte-range locks (other than Linux and the Apple platforms, such
+//! as FreeBSD), handles lock the whole file instead, as redb does there: a reader shared, a
+//! writer exclusively from construction until it has sealed on close. A writer and a reader
+//! then exclude each other as above. Where locks are refused (file systems without them, or
+//! whole-file locks refused too), handles go on uncoordinated, as redb does;
+//! [`CloseReport::coordinated`] says so. That is safe in redb's default `ExclusiveWriter`
+//! mode, and redb refuses the shared modes there.
 //!
 //! # Not supported
 //!
@@ -207,9 +207,9 @@ use lock::{Acquire, CoordLock};
 /// Unlike `redblue::seal`, it refuses a file that is not a redb database
 /// ([`Error::NotRedb`]), a database that needs repair ([`Error::NeedsRepair`]: open it with
 /// redb first), and a file that another redblue-redb handle has open ([`Error::Busy`]; it
-/// never waits). A sealed file is [`Error::AlreadySealed`]. Where byte-range locks are
-/// unavailable it locks the whole file instead, and where those are refused too it seals
-/// uncoordinated, as the backends do.
+/// never waits). A sealed file is [`Error::AlreadySealed`]. On platforms without byte-range
+/// locks it locks the whole file instead; where locks are refused it seals uncoordinated, as
+/// the backends do.
 pub fn seal(path: impl AsRef<Path>) -> Result<(), Error> {
     // Read and write: an exclusive lock needs a handle open for writing on Linux and the Apple
     // platforms
@@ -217,7 +217,9 @@ pub fn seal(path: impl AsRef<Path>) -> Result<(), Error> {
     let mut coord = CoordLock::new(file);
     let acquired = match coord.try_exclusive()? {
         // As the backends do; held until the file is closed on return
-        Acquire::Unsupported => lock::try_whole(coord.file(), true, false)?,
+        Acquire::Unsupported if lock::whole_file_fallback() => {
+            lock::try_whole(coord.file(), true, false)?
+        }
         acquired => acquired,
     };
     if acquired == Acquire::Busy {

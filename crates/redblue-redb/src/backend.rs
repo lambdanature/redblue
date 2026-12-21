@@ -30,7 +30,7 @@ pub(crate) const RECOVERY_REQUIRED: u8 = 0x02;
 /// before redb sees the file.
 ///
 /// Every backend holds the coordination lock shared from construction until redb closes it,
-/// so the trailer cannot change under it. Where byte-range locks are unavailable it locks the
+/// so the trailer cannot change under it. On platforms without byte-range locks it locks the
 /// whole file instead, as redb does: a reader shared, a writer exclusively until redb closes
 /// it. Only where those are refused too does it go on uncoordinated.
 ///
@@ -109,7 +109,7 @@ impl SealedBackend {
         };
         let (coordinated, whole_file) = match acquired {
             Acquire::Acquired => (true, false),
-            Acquire::Unsupported => {
+            Acquire::Unsupported if lock::whole_file_fallback() => {
                 // A writer locks redb's handle, not the coordination one: redb takes its own
                 // exclusive lock on that same open file description, where it converts rather
                 // than conflicts, so the lock is held from here until redb closes the file. A
@@ -121,6 +121,7 @@ impl SealedBackend {
                     Acquire::Unsupported => (false, false),
                 }
             }
+            Acquire::Unsupported => (false, false),
             Acquire::Busy => return Err(Error::Busy),
         };
 
@@ -764,6 +765,10 @@ mod whole_file_tests {
         other.try_lock().unwrap();
     }
 
+    // Not on the Apple platforms: redb keeps its byte-range locks there, which conflict with a
+    // whole-file lock even on redb's own open of the file. Where the fallback runs for real,
+    // redb takes a whole-file lock too.
+    #[cfg(not(target_vendor = "apple"))]
     #[test]
     fn redb_round_trip_seals_on_close() {
         turn_off_range_locks();
