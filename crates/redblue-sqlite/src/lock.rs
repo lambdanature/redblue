@@ -20,21 +20,17 @@ use std::sync::Arc;
 
 /// The last byte of redb's \`BACKEND_LOCK_RANGE\` (\`LOCK_BASE + 896 .. LOCK_BASE + 1024\`), clear
 /// of the byte \`FileBackend\` uses for its Windows queries (\`LOCK_BASE + 897\`).
-#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 pub(crate) const COORD_BYTE: u64 = (1 << 62) + 1023;
 
 /// The byte WAL readers hold shared, next to `COORD_BYTE` in redb's backend lock range.
-#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 pub(crate) const READER_BYTE: u64 = (1 << 62) + 1022;
 
 /// The byte the WAL writer holds, next to `READER_BYTE`.
-#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 pub(crate) const WRITER_BYTE: u64 = (1 << 62) + 1021;
 
 /// The byte that guards the trailer (the seal lock, ADR-005 implementation notes): held shared
 /// while the trailer is inspected or verified, exclusively while it is cut off. Next to
 /// `WRITER_BYTE`.
-#[cfg(any(target_os = "linux", target_vendor = "apple", windows))]
 pub(crate) const SEAL_BYTE: u64 = (1 << 62) + 1020;
 
 /// The outcome of asking for the coordination lock.
