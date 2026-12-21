@@ -59,3 +59,33 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --target ${{ matrix.target }}
+
+  # No hosted FreeBSD runner, so only type-check it. Catches code gated to the
+  # platforms above but used on all of them.
+  check:
+    name: check (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [x86_64-unknown-freebsd]
+    steps:
+      # actions/checkout can't fetch SHA-256 repositories
+      # (https://github.com/actions/checkout/issues/1843), so check out by hand.
+      - name: Check out
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          git fetch --depth=1 --no-tags origin "$GITHUB_SHA"
+          git checkout --detach FETCH_HEAD
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+
+      - name: Check
+        run: cargo check --workspace --all-targets --target ${{ matrix.target }}
