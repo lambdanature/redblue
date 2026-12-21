@@ -12,7 +12,7 @@ use redb::backends::FileBackend;
 use redb::{BackendError, StorageBackend};
 use redblue::{Inspection, Status};
 
-use crate::lock::{Acquire, CoordLock};
+use crate::lock::{self, Acquire, CoordLock};
 use crate::{Busy, CloseOutcome, CloseReport, Error, Options, Verify};
 
 /// The magic number at the start of every redb file.
@@ -30,8 +30,9 @@ pub(crate) const RECOVERY_REQUIRED: u8 = 0x02;
 /// before redb sees the file.
 ///
 /// Every backend holds the coordination lock shared from construction until redb closes it,
-/// so the trailer cannot change under it. Where byte-range locks are unavailable it goes on
-/// uncoordinated, as redb does.
+/// so the trailer cannot change under it. Where byte-range locks are unavailable it locks the
+/// whole file instead, as redb does: a reader shared, a writer exclusively until redb closes
+/// it. Only where those are refused too does it go on uncoordinated.
 ///
 /// When redb closes a writable backend, it seals the file again if it removed a seal, or if
 /// [`Options::seal_on_close`] is on, provided redb shut down cleanly and no other redblue-redb
@@ -49,6 +50,12 @@ pub struct SealedBackend {
     removed_seal: bool,
     /// Writable backends only: seal on close even if the file was not sealed when opened.
     seal_on_close: bool,
+    /// Coordinated through whole-file locks, byte-range locks being unavailable: a reader's
+    /// lock is on the coordination handle, a writer's on redb's.
+    whole_file: bool,
+    /// A writer coordinated through whole-file locks: a second handle on redb's open file
+    /// description, to let go of the writer's lock once redb's `FileBackend` is closed.
+    redb_description: Option<File>,
     report: CloseReport,
     /// `close` has run, by redb or on drop.
     closed: AtomicBool,
@@ -100,16 +107,28 @@ impl SealedBackend {
             Busy::Fail => coord.try_shared()?,
             Busy::Wait => coord.wait_shared()?,
         };
-        let coordinated = match acquired {
-            Acquire::Acquired => true,
-            Acquire::Unsupported => false,
+        let (coordinated, whole_file) = match acquired {
+            Acquire::Acquired => (true, false),
+            Acquire::Unsupported => {
+                // A writer locks redb's handle, not the coordination one: redb takes its own
+                // exclusive lock on that same open file description, where it converts rather
+                // than conflicts, so the lock is held from here until redb closes the file. A
+                // reader holds it shared, beside redb's own shared lock.
+                let target = if writable { &file } else { coord.file() };
+                match lock::try_whole(target, writable, options.busy == Busy::Wait)? {
+                    Acquire::Acquired => (true, true),
+                    Acquire::Busy => return Err(Error::Busy),
+                    Acquire::Unsupported => (false, false),
+                }
+            }
             Acquire::Busy => return Err(Error::Busy),
         };
 
         let mut found = check(coord.file(), options.verify)?;
         let mut removed_seal = false;
         if writable && matches!(found, Inspection::Sealed { .. }) {
-            if coordinated {
+            // The whole-file lock is already exclusive
+            if coordinated && !whole_file {
                 found = lock_exclusive(&mut coord, options, found)?;
             }
             if matches!(found, Inspection::Sealed { .. }) {
@@ -123,6 +142,11 @@ impl SealedBackend {
             _ => None,
         };
 
+        let redb_description = if writable && whole_file {
+            Some(file.try_clone()?)
+        } else {
+            None
+        };
         let report = CloseReport::new(coordinated);
         let backend = SealedBackend {
             inner: FileBackend::new(file),
@@ -131,6 +155,8 @@ impl SealedBackend {
             logical_len,
             removed_seal,
             seal_on_close: writable && options.seal_on_close,
+            whole_file,
+            redb_description,
             report: report.clone(),
             closed: AtomicBool::new(false),
         };
@@ -167,6 +193,10 @@ impl SealedBackend {
             Decision::SkipUnclean => return Ok(Plan::Done(CloseOutcome::SkippedUncleanShutdown)),
             Decision::Seal => {}
         }
+        // With whole-file locks, redb's handle holds the file exclusively until `finish` seals
+        if self.whole_file {
+            return Ok(Plan::Seal);
+        }
         // Never wait here: redb still holds its own locks, and waiting could deadlock with them
         match coord.try_exclusive()? {
             Acquire::Busy => return Ok(Plan::Done(CloseOutcome::SkippedOtherHandlesOpen)),
@@ -201,16 +231,28 @@ impl SealedBackend {
         // Close redb's handle before sealing: on Windows its byte-range locks are enforced and
         // would block the coordination handle's reads and writes (os error 33). The exclusive
         // coordination lock, taken while planning, keeps other redblue-redb handles out.
+        // With whole-file locks, seal while redb's handle still holds the file exclusively,
+        // which keeps every other handle out until the seal is written. Letting go first would
+        // let a waiting handle in before the seal. Unix only, where those locks are advisory and
+        // the coordination handle can write beside them.
+        let plan = match plan {
+            Plan::Seal if self.whole_file => Plan::Done(seal_outcome(coord.file())),
+            plan => plan,
+        };
         let closed = self.inner.close();
         let outcome = match (plan, &closed) {
             (Plan::Done(outcome), _) => outcome,
             (Plan::Seal, Err(err)) => backend_failed(err),
-            (Plan::Seal, Ok(())) => match redblue::seal_file(coord.file()) {
-                Ok(_) => CloseOutcome::Sealed,
-                Err(err) => error_failed(err.into()),
-            },
+            (Plan::Seal, Ok(())) => seal_outcome(coord.file()),
         };
-        let released = coord.release();
+        // Our whole-file lock: a writer's, on redb's open file description, outlasts redb's
+        // own if redb never took one; a reader's is on the coordination handle
+        let unlocked = match &self.redb_description {
+            Some(description) => lock::unlock_whole(description),
+            None if self.whole_file => lock::unlock_whole(coord.file()),
+            None => Ok(()),
+        };
+        let released = coord.release().and(unlocked);
         self.report.set_outcome(outcome);
         synced?;
         closed?;
@@ -290,6 +332,14 @@ enum Plan {
     Done(CloseOutcome),
     /// Seal once redb's `FileBackend` is closed; the coordination lock is held exclusively.
     Seal,
+}
+
+/// Seals through the coordination handle, as a close outcome.
+fn seal_outcome(file: &File) -> CloseOutcome {
+    match redblue::seal_file(file) {
+        Ok(_) => CloseOutcome::Sealed,
+        Err(err) => error_failed(err.into()),
+    }
 }
 
 /// A close-time I/O failure from redb's backend, as a close outcome.
@@ -385,6 +435,7 @@ impl fmt::Debug for SealedBackend {
             .field("logical_len", &self.logical_len)
             .field("removed_seal", &self.removed_seal)
             .field("seal_on_close", &self.seal_on_close)
+            .field("whole_file", &self.whole_file)
             .field("coordination_lock", &held)
             .finish()
     }
@@ -595,5 +646,174 @@ mod tests {
         assert!(!backend.removed_seal);
         assert_eq!(backend.len().unwrap(), unsealed_len);
         assert_eq!(std::fs::metadata(&path).unwrap().len(), unsealed_len);
+    }
+}
+
+// The whole-file fallback, run on any Unix by turning byte-range locks off for the test's own
+// thread. redb itself keeps its byte-range locks here, so the other side of each conflict is
+// either another backend or a plain `flock`, standing in for redb's own whole-file lock.
+#[cfg(all(test, unix))]
+mod whole_file_tests {
+    use super::*;
+    use crate::lock::turn_off_range_locks;
+    use redb::{Builder, ReadableDatabase, ReadableTable, TableDefinition};
+    use redblue::Status;
+    use std::path::PathBuf;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    const TABLE: TableDefinition<u64, u64> = TableDefinition::new("t");
+
+    fn sealed() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sealed");
+        std::fs::write(&path, b"not sealed").unwrap();
+        redblue::seal(&path).unwrap();
+        (dir, path)
+    }
+
+    fn wait() -> Options {
+        Options {
+            busy: Busy::Wait,
+            ..Options::default()
+        }
+    }
+
+    #[test]
+    fn writable_with_reader_open_is_busy_and_keeps_the_seal() {
+        turn_off_range_locks();
+        let (_dir, path) = sealed();
+        let before = std::fs::read(&path).unwrap();
+        let (_reader, report) = SealedBackend::read_only(&path, Options::default()).unwrap();
+        assert!(report.coordinated());
+        let result = SealedBackend::writable(&path, Options::default());
+        assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+    }
+
+    #[test]
+    fn writable_with_redb_reader_lock_is_busy() {
+        turn_off_range_locks();
+        let (_dir, path) = sealed();
+        // A redb reader's own whole-file lock, on its own handle
+        let redb_reader = File::open(&path).unwrap();
+        redb_reader.try_lock_shared().unwrap();
+        let result = SealedBackend::writable(&path, Options::default());
+        assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+        assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+    }
+
+    #[test]
+    fn read_only_while_writer_open_is_busy() {
+        turn_off_range_locks();
+        let (_dir, path) = sealed();
+        let (writer, report) = SealedBackend::writable(&path, Options::default()).unwrap();
+        assert!(report.coordinated());
+        assert!(writer.removed_seal);
+        let result = SealedBackend::read_only(&path, Options::default());
+        assert!(matches!(result, Err(Error::Busy)), "{result:?}");
+        drop(writer);
+        assert_eq!(report.outcome(), CloseOutcome::Sealed);
+        assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+        assert!(SealedBackend::read_only(&path, Options::default()).is_ok());
+    }
+
+    #[test]
+    fn writable_wait_proceeds_after_reader_closes() {
+        turn_off_range_locks();
+        let (_dir, path) = sealed();
+        let (reader, _report) = SealedBackend::read_only(&path, Options::default()).unwrap();
+        let start = Instant::now();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(reader);
+        });
+        let (writer, _report) = SealedBackend::writable(&path, wait()).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(150));
+        holder.join().unwrap();
+        assert!(writer.removed_seal);
+    }
+
+    #[test]
+    fn read_only_wait_proceeds_after_writer_closes() {
+        turn_off_range_locks();
+        let (_dir, path) = sealed();
+        let (writer, report) = SealedBackend::writable(&path, Options::default()).unwrap();
+        let start = Instant::now();
+        let holder = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(200));
+            drop(writer);
+        });
+        let (reader, _) = SealedBackend::read_only(&path, wait()).unwrap();
+        assert!(start.elapsed() >= Duration::from_millis(150));
+        holder.join().unwrap();
+        assert_eq!(report.outcome(), CloseOutcome::Sealed);
+        // It waited for the seal to go back on, so it sees it
+        assert!(reader.logical_len.is_some());
+    }
+
+    #[test]
+    fn writer_seals_before_letting_go() {
+        turn_off_range_locks();
+        let (_dir, path) = sealed();
+        let (writer, report) = SealedBackend::writable(&path, Options::default()).unwrap();
+        writer.close().unwrap();
+        assert_eq!(report.outcome(), CloseOutcome::Sealed);
+        // Let go once closed, though redb never took a lock of its own here
+        let other = File::open(&path).unwrap();
+        other.try_lock().unwrap();
+    }
+
+    #[test]
+    fn redb_round_trip_seals_on_close() {
+        turn_off_range_locks();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.redb");
+        let options = Options {
+            seal_on_close: true,
+            ..Options::default()
+        };
+        let (backend, report) = SealedBackend::writable(&path, options.clone()).unwrap();
+        let db = Builder::new().create_with_backend(backend).unwrap();
+        let tx = db.begin_write().unwrap();
+        tx.open_table(TABLE).unwrap().insert(1, 2).unwrap();
+        tx.commit().unwrap();
+        db.close().unwrap();
+        assert!(report.coordinated());
+        assert_eq!(report.outcome(), CloseOutcome::Sealed);
+        assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
+
+        // Open for writing again: the seal comes off and goes back on
+        let (backend, report) = SealedBackend::writable(&path, options).unwrap();
+        let db = Builder::new().create_with_backend(backend).unwrap();
+        db.close().unwrap();
+        assert_eq!(report.outcome(), CloseOutcome::Sealed);
+
+        let (backend, _report) = SealedBackend::read_only(&path, Options::default()).unwrap();
+        let db = Builder::new().open_read_only_with_backend(backend).unwrap();
+        let value = db
+            .begin_read()
+            .unwrap()
+            .open_table(TABLE)
+            .unwrap()
+            .get(1)
+            .unwrap()
+            .unwrap()
+            .value();
+        assert_eq!(value, 2);
+    }
+
+    #[test]
+    fn seal_by_hand_with_reader_open_is_busy() {
+        turn_off_range_locks();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("db.redb");
+        drop(redb::Database::create(&path).unwrap());
+        let reader = File::open(&path).unwrap();
+        reader.try_lock_shared().unwrap();
+        assert!(matches!(crate::seal(&path), Err(Error::Busy)));
+        drop(reader);
+        crate::seal(&path).unwrap();
+        assert_eq!(redblue::verify(&path).unwrap(), Status::Valid);
     }
 }

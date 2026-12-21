@@ -209,10 +209,33 @@ Changing the trailer (removing it in the writable constructor, sealing on close,
 only when no other redblue-redb handle has the file open. So a handle's
 view of the trailer never changes while it is open.
 
-**Without range locks**, a handle carries on without the coordination lock,
-mirroring redb: that is safe in `ExclusiveWriter` mode, and redb itself
-refuses the shared modes there. The close report and a query on the
-backend say that the handle is uncoordinated. (Our call.)
+**Without range locks** (FreeBSD, for example), redb locks the whole file
+instead (`flock` on Unix): a reader shared, a writer exclusively. Every
+handle there falls back to whole-file locks too ([#33](https://github.com/lambdanature/redblue/issues/33)):
+
+- A **read-only** handle locks the whole file shared through its own handle
+  before it reads the trailer, and keeps that lock until `close`.
+- A **writable** handle locks the whole file exclusively through the handle
+  it passes to redb, before it reads or removes the trailer. redb later takes
+  its own exclusive lock through that same open file, which converts the
+  lock rather than conflicting with it, so the file is never left unlocked
+  between the seal coming off and redb opening it.
+- **Sealing on close** writes the trailer before redb's handle lets go of
+  the file, while the exclusive lock still keeps every other handle out.
+  Whole-file locks are advisory on Unix, so the backend's second handle can
+  write beside them (unlike Windows, section 5). Then it closes redb's
+  backend and lets go of its own lock.
+- **`redblue_redb::seal`** locks the whole file exclusively, without waiting.
+
+Busy and waiting follow the same `Fail`/`Wait` setting as above. The
+fallback is Unix only: on Windows a whole-file lock is enforced on reads and
+writes and would shut the backend's second handle out of the trailer.
+
+Where whole-file locks are refused too, and on Windows without range locks,
+a handle carries on uncoordinated, mirroring redb: that is safe in
+`ExclusiveWriter` mode, and redb itself refuses the shared modes there. The
+close report and a query on the backend say that the handle is
+uncoordinated. (Our call.)
 
 **A read-only handle** that finds the coordination byte held exclusively
 (a writer is removing the seal or sealing) follows the same `Fail`/`Wait`

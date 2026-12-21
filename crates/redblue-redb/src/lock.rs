@@ -5,8 +5,10 @@
 //! (its own handle on Windows) and never touches \`FileBackend\`'s locks. The platform calls
 //! mirror redb 5.0.1's \`range_lock.rs\`: open file description locks through \`fcntl\` on Linux
 //! and the Apple platforms, \`LockFileEx\` on Windows. Elsewhere, and wherever the file system
-//! refuses byte-range locks, the lock reports \`Unsupported\` and the caller goes on
-//! uncoordinated.
+//! refuses byte-range locks, the lock reports \`Unsupported\`.
+//!
+//! There the caller falls back to whole-file locks ([`try_whole`]), as redb does: `flock` on
+//! Unix. Only where those are refused too does it go on uncoordinated.
 
 use std::fs::File;
 use std::io;
@@ -43,6 +45,29 @@ pub(crate) struct CoordLock {
     state: Held,
 }
 
+// Tests turn byte-range locks off for their own thread, to run the whole-file fallback on
+// platforms that have them
+#[cfg(test)]
+thread_local! {
+    static RANGE_LOCKS_OFF: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Makes the coordination lock report `Unsupported` on this thread from now on.
+#[cfg(test)]
+pub(crate) fn turn_off_range_locks() {
+    RANGE_LOCKS_OFF.set(true);
+}
+
+#[cfg(test)]
+fn range_locks_off() -> bool {
+    RANGE_LOCKS_OFF.get()
+}
+
+#[cfg(not(test))]
+fn range_locks_off() -> bool {
+    false
+}
+
 impl CoordLock {
     /// Takes a separate open of the file: never redb's own handle, nor a clone of it.
     pub(crate) fn new(file: File) -> Self {
@@ -69,6 +94,9 @@ impl CoordLock {
 
     /// Takes the lock shared without waiting. Held exclusively, it is downgraded.
     pub(crate) fn try_shared(&mut self) -> io::Result<Acquire> {
+        if range_locks_off() {
+            return Ok(Acquire::Unsupported);
+        }
         match self.state {
             Held::Shared => Ok(Acquire::Acquired),
             Held::Exclusive => self.downgrade().map(|()| Acquire::Acquired),
@@ -79,6 +107,9 @@ impl CoordLock {
     /// Takes the lock shared, waiting for an exclusive holder to let go. Held exclusively, it
     /// is downgraded.
     pub(crate) fn wait_shared(&mut self) -> io::Result<Acquire> {
+        if range_locks_off() {
+            return Ok(Acquire::Unsupported);
+        }
         match self.state {
             Held::Shared => Ok(Acquire::Acquired),
             Held::Exclusive => self.downgrade().map(|()| Acquire::Acquired),
@@ -94,6 +125,9 @@ impl CoordLock {
     /// and taken again, which fails if another handle took the byte exclusively in between:
     /// after `Busy`, check [`held`](Self::held) to learn whether the shared lock is still held.
     pub(crate) fn try_exclusive(&mut self) -> io::Result<Acquire> {
+        if range_locks_off() {
+            return Ok(Acquire::Unsupported);
+        }
         match self.state {
             Held::Exclusive => Ok(Acquire::Acquired),
             Held::None => self.take(sys::try_lock(&self.file, true), Held::Exclusive),
@@ -123,6 +157,9 @@ impl CoordLock {
     /// upgraded; two handles upgrading this way wait for each other forever, so only call this
     /// without a lock held.
     pub(crate) fn wait_exclusive(&mut self) -> io::Result<Acquire> {
+        if range_locks_off() {
+            return Ok(Acquire::Unsupported);
+        }
         match self.state {
             Held::Exclusive => Ok(Acquire::Acquired),
             Held::Shared if !sys::CONVERTS_IN_PLACE => {
@@ -169,6 +206,59 @@ impl CoordLock {
             Err(err) => Err(err),
         }
     }
+}
+
+/// Locks the whole file: the fallback where byte-range locks are `Unsupported`, mirroring
+/// redb 5's `lock_whole_file`, which takes std's `File::try_lock` (`flock` on Unix) on its
+/// own handle in that case: shared for a reader, exclusively for a writer.
+///
+/// The lock belongs to the open file description, so another open of the file conflicts with
+/// it, but a lock taken again through the same description (redb's, on the handle given to
+/// it) converts instead. Unix only: on Windows a whole-file lock is enforced on reads and
+/// writes, and would shut the coordination handle out of the trailer.
+#[cfg(unix)]
+pub(crate) fn try_whole(file: &File, exclusive: bool, wait: bool) -> io::Result<Acquire> {
+    use std::fs::TryLockError;
+
+    let result = match (exclusive, wait) {
+        (true, true) => file.lock().map_err(TryLockError::Error),
+        (true, false) => file.try_lock(),
+        (false, true) => file.lock_shared().map_err(TryLockError::Error),
+        (false, false) => file.try_lock_shared(),
+    };
+    match result {
+        Ok(()) => Ok(Acquire::Acquired),
+        Err(TryLockError::WouldBlock) => Ok(Acquire::Busy),
+        Err(TryLockError::Error(err)) if whole_unsupported(&err) => Ok(Acquire::Unsupported),
+        Err(TryLockError::Error(err)) => Err(err),
+    }
+}
+
+/// Refused whole-file locks: a file system without `flock`, or a full lock table.
+#[cfg(unix)]
+fn whole_unsupported(err: &io::Error) -> bool {
+    err.kind() == io::ErrorKind::Unsupported
+        || matches!(err.raw_os_error(), Some(code) if code == libc::ENOLCK
+            || code == libc::ENOTSUP
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOSYS
+            || code == libc::EINVAL)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn try_whole(_file: &File, _exclusive: bool, _wait: bool) -> io::Result<Acquire> {
+    Ok(Acquire::Unsupported)
+}
+
+/// Lets go of a lock taken with [`try_whole`]. Without one, does nothing.
+#[cfg(unix)]
+pub(crate) fn unlock_whole(file: &File) -> io::Result<()> {
+    file.unlock()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn unlock_whole(_file: &File) -> io::Result<()> {
+    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_vendor = "apple"))]
