@@ -226,7 +226,8 @@ pub(crate) fn path_of(name: &CStr) -> Option<PathBuf> {
 /// Registers the open main file `sub` and checks its seal as `options` say, holding SQLite's
 /// `SHARED` lock so no SQLite writer changes it meanwhile. Fails with a SQLite result code,
 /// having let go of the registration; `SQLITE_BUSY` if a writable connection waited too long
-/// for immutable readers to close or was refused as a second writer (DRAFT-36-redblue-sqlite-single-writer).
+/// for immutable readers to close or was refused as a second writer
+/// (ADR-007-redblue-sqlite-single-writer).
 ///
 /// A read-only connection stays immutable if it could take the role and the file is sealed,
 /// in WAL mode, and has no stale seal (ADR-005 sections 3 and 4).

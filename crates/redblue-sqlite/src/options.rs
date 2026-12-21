@@ -34,6 +34,6 @@ pub struct Options {
     /// [`OtherWriter`](crate::OpenRefusal::OtherWriter). Read-write connections inside one
     /// process share the role and are all allowed; read-only connections are not affected.
     /// Where the file system has no byte-range locks, writers are not kept apart. Default:
-    /// off. See DRAFT-36-redblue-sqlite-single-writer.
+    /// off. See ADR-007-redblue-sqlite-single-writer.
     pub single_writer: bool,
 }

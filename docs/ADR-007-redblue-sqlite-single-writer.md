@@ -1,4 +1,4 @@
-# DRAFT: One writer at a time in redblue-sqlite
+# ADR-007: One writer at a time in redblue-sqlite
 
 **Status:** Accepted
 **Date:** 2026-12-21

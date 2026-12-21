@@ -1,6 +1,6 @@
 //! With `Options::single_writer`, only one process at a time has a file open for writing
 //! through the VFS; another process's read-write open is refused at once with
-//! `SQLITE_BUSY`, and `open_refusal` says why (DRAFT-36-redblue-sqlite-single-writer).
+//! `SQLITE_BUSY`, and `open_refusal` says why (ADR-007-redblue-sqlite-single-writer).
 
 use redblue_sqlite::{OpenRefusal, Options, open_refusal, register_as};
 use rusqlite::{Connection, ErrorCode, OpenFlags};
