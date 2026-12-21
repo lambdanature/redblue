@@ -209,9 +209,10 @@ Changing the trailer (removing it in the writable constructor, sealing on close,
 only when no other redblue-redb handle has the file open. So a handle's
 view of the trailer never changes while it is open.
 
-**Without range locks** (FreeBSD, for example), redb locks the whole file
-instead (`flock` on Unix): a reader shared, a writer exclusively. Every
-handle there falls back to whole-file locks too ([#33](https://github.com/lambdanature/redblue/issues/33)):
+**On platforms without range locks** (other than Linux, Apple and Windows,
+such as FreeBSD), redb locks the whole file instead (`flock` on Unix): a
+reader shared, a writer exclusively. Every handle there falls back to
+whole-file locks too ([#33](https://github.com/lambdanature/redblue/issues/33)):
 
 - A **read-only** handle locks the whole file shared through its own handle
   before it reads the trailer, and keeps that lock until `close`.
@@ -231,8 +232,11 @@ Busy and waiting follow the same `Fail`/`Wait` setting as above. The
 fallback is Unix only: on Windows a whole-file lock is enforced on reads and
 writes and would shut the backend's second handle out of the trailer.
 
-Where whole-file locks are refused too, and on Windows without range locks,
-a handle carries on uncoordinated, mirroring redb: that is safe in
+Only there: redb falls back to whole-file locks nowhere else, and on the
+Apple platforms a whole-file lock conflicts with redb's range locks, even on
+redb's own open of the file. So on a file system that refuses range locks
+on Linux, Apple or Windows, or where whole-file locks are refused too, a
+handle carries on uncoordinated, mirroring redb: that is safe in
 `ExclusiveWriter` mode, and redb itself refuses the shared modes there. The
 close report and a query on the backend say that the handle is
 uncoordinated. (Our call.)

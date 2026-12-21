@@ -7,8 +7,9 @@
 //! and the Apple platforms, \`LockFileEx\` on Windows. Elsewhere, and wherever the file system
 //! refuses byte-range locks, the lock reports \`Unsupported\`.
 //!
-//! There the caller falls back to whole-file locks ([`try_whole`]), as redb does: `flock` on
-//! Unix. Only where those are refused too does it go on uncoordinated.
+//! On platforms without byte-range locks the caller falls back to whole-file locks
+//! ([`try_whole`]), as redb does: `flock` on Unix. Otherwise, or where those are refused too,
+//! it goes on uncoordinated.
 
 use std::fs::File;
 use std::io;
@@ -66,6 +67,16 @@ fn range_locks_off() -> bool {
 #[cfg(not(test))]
 fn range_locks_off() -> bool {
     false
+}
+
+/// Whether to fall back to whole-file locks when the coordination lock is `Unsupported`:
+/// only on platforms without byte-range locks, the only place redb 5 falls back to them too
+/// (its range locks report `ErrorKind::Unsupported` nowhere else). On Linux and the Apple
+/// platforms a file system that refuses byte-range locks leaves redb on its range locks, and
+/// on the Apple platforms a whole-file lock would conflict with those, even on redb's own
+/// open of the file.
+pub(crate) fn whole_file_fallback() -> bool {
+    !cfg!(any(target_os = "linux", target_vendor = "apple", windows)) || range_locks_off()
 }
 
 impl CoordLock {
