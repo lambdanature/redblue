@@ -16,7 +16,7 @@
 
 use crate::file::{LOCK_RETRY, LOCK_TIMEOUT};
 use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, SEAL_BYTE, WRITER_BYTE};
-use crate::report::CloseOutcome;
+use crate::report::{CloseOutcome, OpenRefusal};
 use redblue::{Inspection, Storage};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -25,7 +25,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// A file's identity: device and inode on Unix, volume serial number and file index on
 /// Windows. Stable while the file is open, which the registry's handles make sure of.
@@ -71,6 +71,8 @@ struct Entry {
     seal: Arc<SealLock>,
     /// The outcome of the last close, once one closed.
     last_outcome: Option<CloseOutcome>,
+    /// Why the last read-write open was refused, if it was.
+    last_refusal: Option<OpenRefusal>,
 }
 
 impl Entry {
@@ -269,6 +271,7 @@ fn entry(id: FileId) -> Arc<Mutex<Entry>> {
             writers: 0,
             seal: Arc::new(SealLock::new()),
             last_outcome: None,
+            last_refusal: None,
         }))
     }))
 }
@@ -313,72 +316,117 @@ fn is_read_only_refusal(err: &io::Error) -> bool {
 ///
 /// A writable connection then takes the writer role (ADR-005 section 3): it waits until no
 /// immutable reader has the file open, here or in another process, and holds the writer byte
-/// shared until it closes. `WouldBlock` after [`LOCK_TIMEOUT`], with nothing registered.
-pub(crate) fn acquire(path: &Path, writable: bool) -> io::Result<FileId> {
+/// until it closes: shared, or exclusively with `single_writer` (DRAFT-36-redblue-sqlite-single-writer), so
+/// no other process can write meanwhile. `WouldBlock` after [`LOCK_TIMEOUT`], or at once when
+/// `single_writer` finds another process writing, with nothing registered and the reason
+/// kept for [`last_refusal`].
+pub(crate) fn acquire(path: &Path, writable: bool, single_writer: bool) -> io::Result<FileId> {
     let id = FileId::of_path(path)?;
     let entry = entry(id);
-    register(&mut lock(&entry), path, id, writable)?;
+    {
+        let mut guard = lock(&entry);
+        if writable {
+            guard.last_refusal = None;
+        }
+        register(&mut guard, path, id, writable)?;
+    }
     if !writable {
         return Ok(id);
     }
-    let deadline = Instant::now() + LOCK_TIMEOUT;
+    let start = Instant::now();
+    let deadline = start + LOCK_TIMEOUT;
     loop {
         let mut guard = lock(&entry);
         let entry = &mut *guard;
         let taken = if entry.immutable == 0 {
-            take_writer(entry)
+            take_writer(entry, single_writer)
         } else {
-            Ok(false)
+            Ok(Taken::Busy(OpenRefusal::ImmutableReader))
         };
-        match taken {
-            Ok(true) => return Ok(id),
-            Ok(false) if Instant::now() < deadline => {}
-            Ok(false) => {
-                unregister(entry);
-                return Err(io::Error::new(
-                    io::ErrorKind::WouldBlock,
-                    "an immutable reader has the database file open",
-                ));
+        let refusal = match taken {
+            Ok(Taken::Yes) => return Ok(id),
+            Ok(Taken::Busy(OpenRefusal::OtherWriter))
+                if single_writer && start.elapsed() >= SINGLE_WRITER_GRACE =>
+            {
+                OpenRefusal::OtherWriter
             }
+            Ok(Taken::Busy(_)) if Instant::now() < deadline => {
+                // Lets go of the entry while waiting, so the readers can close
+                drop(guard);
+                thread::sleep(LOCK_RETRY);
+                continue;
+            }
+            Ok(Taken::Busy(refusal)) => refusal,
             Err(err) => {
                 unregister(entry);
                 return Err(err);
             }
-        }
-        // Lets go of the entry while waiting, so the readers can close
-        drop(guard);
-        thread::sleep(LOCK_RETRY);
+        };
+        unregister(entry);
+        entry.last_refusal = Some(refusal);
+        let message = match refusal {
+            OpenRefusal::OtherWriter => "another process has the database file open for writing",
+            OpenRefusal::ImmutableReader => "an immutable reader has the database file open",
+        };
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, message));
     }
 }
 
+/// How long a single-writer open retries a busy writer byte before it refuses. On Windows an
+/// immutable reader opening elsewhere probes the byte by taking it for an instant, which looks
+/// like a writer; on Unix the probe takes nothing, so a busy byte is always a writer.
+const SINGLE_WRITER_GRACE: Duration = if cfg!(windows) {
+    Duration::from_millis(100)
+} else {
+    Duration::ZERO
+};
+
+/// What [`take_writer`] found.
+enum Taken {
+    /// The connection has the writer role.
+    Yes,
+    /// Another process is in the way, for the reason given.
+    Busy(OpenRefusal),
+}
+
 /// Takes the writer role if no other process has an immutable reader open: the reader byte
-/// exclusively for a moment, then the writer byte shared. `Ok(false)` if busy. Without a
+/// exclusively for a moment, then the writer byte, shared or with `single_writer`
+/// exclusively. `Busy` with the reason if another process is in the way. Without a
 /// read-write handle this process cannot write the file, and without byte-range locks
-/// nothing can be told, so then only the count applies.
-fn take_writer(entry: &mut Entry) -> io::Result<bool> {
+/// nothing can be told, so then only the count applies. Inside this process the first writer
+/// decides how the byte is held; later ones share it as it is.
+fn take_writer(entry: &mut Entry, single_writer: bool) -> io::Result<Taken> {
     if entry.writers == 0
         && let Some(rw) = entry.rw.as_ref()
     {
         let reader = lock_on(&mut entry.reader, rw, READER_BYTE);
         if reader.try_exclusive()? == Acquire::Busy {
-            return Ok(false);
+            // Taken exclusively for a moment by a writer opening elsewhere too, but then held
+            // for long only by immutable readers
+            return Ok(Taken::Busy(OpenRefusal::ImmutableReader));
         }
-        let shared = lock_on(&mut entry.writer, rw, WRITER_BYTE).try_shared();
+        let writer = lock_on(&mut entry.writer, rw, WRITER_BYTE);
+        let taken = if single_writer {
+            writer.try_exclusive()
+        } else {
+            writer.try_shared()
+        };
         if let Err(err) = entry.reader.as_mut().map_or(Ok(()), CoordLock::release) {
             // The writer byte held with no writer counted would keep immutable readers
             // elsewhere out until this process exits
-            if let (Ok(Acquire::Acquired), Some(writer)) = (&shared, entry.writer.as_mut()) {
+            if let (Ok(Acquire::Acquired), Some(writer)) = (&taken, entry.writer.as_mut()) {
                 let _ = writer.release();
             }
             return Err(err);
         }
-        // Busy only for the instant a reader elsewhere probes the byte (Windows): try again
-        if shared? == Acquire::Busy {
-            return Ok(false);
+        // Busy while another process writes with `single_writer` (or, with it, at all), and
+        // for the instant a reader elsewhere probes the byte (Windows)
+        if taken? == Acquire::Busy {
+            return Ok(Taken::Busy(OpenRefusal::OtherWriter));
         }
     }
     entry.writers += 1;
-    Ok(true)
+    Ok(Taken::Yes)
 }
 
 /// Opens the handles if needed, takes the coordination lock, and counts the connection.
@@ -681,6 +729,14 @@ pub(crate) fn last_outcome(path: &Path) -> Option<CloseOutcome> {
     entry.last_outcome.clone()
 }
 
+/// Why the last read-write open of the file at `path` was refused; `None` if it was not, or
+/// no connection opened the file.
+pub(crate) fn last_refusal(path: &Path) -> Option<OpenRefusal> {
+    let id = FileId::of_path(path).ok()?;
+    let entry = existing(&id)?;
+    lock(&entry).last_refusal
+}
+
 #[cfg(unix)]
 mod sys {
     use super::FileId;
@@ -805,11 +861,11 @@ mod sys {
 #[cfg(all(test, any(target_os = "linux", target_vendor = "apple", windows)))]
 mod tests {
     use super::{
-        FileId, Role, SealLock, acquire, existing, leave_immutable, release, remove_seal,
-        remove_seal_via_handle, try_immutable,
+        FileId, Role, SealLock, acquire, existing, last_refusal, leave_immutable, release,
+        remove_seal, remove_seal_via_handle, try_immutable,
     };
     use crate::lock::{Acquire, COORD_BYTE, CoordLock, Held, READER_BYTE, SEAL_BYTE, WRITER_BYTE};
-    use crate::report::{CloseOutcome, close_outcome};
+    use crate::report::{CloseOutcome, OpenRefusal, close_outcome};
     use std::fs::{File, OpenOptions};
     use std::path::PathBuf;
     use std::sync::Arc;
@@ -838,8 +894,8 @@ mod tests {
         let (dir, path) = scratch();
         let link = dir.path().join("link");
         std::os::unix::fs::symlink(&path, &link).unwrap();
-        let a = acquire(&path, true).unwrap();
-        let b = acquire(&link, true).unwrap();
+        let a = acquire(&path, true, false).unwrap();
+        let b = acquire(&link, true, false).unwrap();
         assert_eq!(a, b);
         assert_eq!(count(&a), 2);
         assert_eq!(
@@ -860,7 +916,7 @@ mod tests {
         let (_dir, path) = scratch();
         let ids: Vec<_> = [true, false, true]
             .into_iter()
-            .map(|writable| acquire(&path, writable).unwrap())
+            .map(|writable| acquire(&path, writable, false).unwrap())
             .collect();
         assert_eq!(count(&ids[0]), 3);
         assert_eq!(
@@ -888,8 +944,8 @@ mod tests {
         let (_dir, path) = scratch();
         std::fs::write(&path, b"content").unwrap();
         redblue::seal(&path).unwrap();
-        let a = acquire(&path, true).unwrap();
-        let b = acquire(&path, true).unwrap();
+        let a = acquire(&path, true, false).unwrap();
+        let b = acquire(&path, true, false).unwrap();
         remove_seal_via_handle(&b).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), b"content");
         release_not_last(&b, Role::ReadWrite);
@@ -897,7 +953,7 @@ mod tests {
             assert!(last.seal_removed);
             CloseOutcome::Sealed
         });
-        let c = acquire(&path, true).unwrap();
+        let c = acquire(&path, true, false).unwrap();
         release(&c, Role::ReadWrite, |last| {
             assert!(!last.seal_removed);
             CloseOutcome::StillSealed
@@ -908,7 +964,7 @@ mod tests {
     fn remove_seal_of_unsealed_file_changes_nothing() {
         let (_dir, path) = scratch();
         std::fs::write(&path, b"content").unwrap();
-        let id = acquire(&path, true).unwrap();
+        let id = acquire(&path, true, false).unwrap();
         let file = File::open(&path).unwrap();
         remove_seal(&id, &mut &file).unwrap();
         // Closing another open of the file keeps the registry's locks, which are open file
@@ -932,7 +988,7 @@ mod tests {
     #[test]
     fn last_close_try_exclusive_busy_when_other_handle_shares() {
         let (_dir, path) = scratch();
-        let id = acquire(&path, true).unwrap();
+        let id = acquire(&path, true, false).unwrap();
         let open = || {
             let file = OpenOptions::new().read(true).write(true).open(&path);
             CoordLock::new(Arc::new(file.unwrap()), COORD_BYTE)
@@ -949,7 +1005,7 @@ mod tests {
         other.release().unwrap();
 
         // And with nobody else, the last close gets it exclusively
-        let id = acquire(&path, true).unwrap();
+        let id = acquire(&path, true, false).unwrap();
         release(&id, Role::ReadWrite, |last| {
             assert_eq!(last.try_exclusive().unwrap(), Acquire::Acquired);
             CloseOutcome::Sealed
@@ -960,7 +1016,7 @@ mod tests {
     #[test]
     fn read_only_connection_gets_read_write_handle_when_possible() {
         let (_dir, path) = scratch();
-        let id = acquire(&path, false).unwrap();
+        let id = acquire(&path, false, false).unwrap();
         {
             let entry = existing(&id).unwrap();
             let entry = entry.lock().unwrap();
@@ -980,9 +1036,9 @@ mod tests {
         if OpenOptions::new().write(true).open(&path).is_ok() {
             return; // running as root: nothing is read-only
         }
-        let ro = acquire(&path, false).unwrap();
+        let ro = acquire(&path, false, false).unwrap();
         mode(0o644).unwrap();
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
         let entry = existing(&rw).unwrap();
         {
             let entry = entry.lock().unwrap();
@@ -1009,13 +1065,13 @@ mod tests {
     #[test]
     fn handles_are_never_closed() {
         let (_dir, path) = scratch();
-        let id = acquire(&path, true).unwrap();
+        let id = acquire(&path, true, false).unwrap();
         let open = handles_on(&path);
         assert_eq!(open, 1);
         release(&id, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(handles_on(&path), open);
         // Opening again reuses the kept handle
-        let id = acquire(&path, true).unwrap();
+        let id = acquire(&path, true, false).unwrap();
         assert_eq!(handles_on(&path), open);
         release(&id, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(handles_on(&path), open);
@@ -1030,7 +1086,7 @@ mod tests {
         if OpenOptions::new().write(true).open(&path).is_ok() {
             return; // running as root: nothing is read-only
         }
-        let id = acquire(&path, true).unwrap();
+        let id = acquire(&path, true, false).unwrap();
         assert_eq!(
             remove_seal_via_handle(&id).unwrap_err().kind(),
             std::io::ErrorKind::PermissionDenied
@@ -1041,7 +1097,7 @@ mod tests {
             assert!(entry.rw.is_none());
             assert_eq!(entry.ro.as_ref().unwrap().held(), Held::Shared);
         }
-        let again = acquire(&path, true).unwrap();
+        let again = acquire(&path, true, false).unwrap();
         assert_eq!(count(&id), 2);
         release_not_last(&again, Role::ReadWrite);
         release(&id, Role::ReadWrite, |last| {
@@ -1066,15 +1122,15 @@ mod tests {
     #[test]
     fn immutable_and_writer_roles_exclude_each_other() {
         let (_dir, path) = scratch();
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
         assert_eq!(roles(&rw), (0, 1, Some(Held::None), Some(Held::Shared)));
-        let ro = acquire(&path, false).unwrap();
+        let ro = acquire(&path, false, false).unwrap();
         assert!(!try_immutable(&ro).unwrap());
         release_not_last(&ro, Role::ReadOnly);
         release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(roles(&rw), (0, 0, Some(Held::None), Some(Held::None)));
 
-        let ro = acquire(&path, false).unwrap();
+        let ro = acquire(&path, false, false).unwrap();
         assert!(try_immutable(&ro).unwrap());
         assert!(try_immutable(&ro).unwrap());
         assert_eq!(roles(&ro), (2, 0, Some(Held::Shared), Some(Held::None)));
@@ -1087,14 +1143,87 @@ mod tests {
     #[test]
     fn writer_gives_up_on_immutable_reader_and_unregisters() {
         let (_dir, path) = scratch();
-        let ro = acquire(&path, false).unwrap();
+        let ro = acquire(&path, false, false).unwrap();
         assert!(try_immutable(&ro).unwrap());
-        let err = acquire(&path, true).expect_err("the writer got in");
+        let err = acquire(&path, true, false).expect_err("the writer got in");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(last_refusal(&path), Some(OpenRefusal::ImmutableReader));
         assert_eq!(count(&ro), 1);
         assert_eq!(roles(&ro), (1, 0, Some(Held::Shared), Some(Held::None)));
         release(&ro, Role::Immutable, |_| CloseOutcome::StillSealed);
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+    }
+
+    #[test]
+    fn single_writer_holds_the_writer_byte_exclusively() {
+        let (_dir, path) = scratch();
+        let a = acquire(&path, true, true).unwrap();
+        assert_eq!(roles(&a), (0, 1, Some(Held::None), Some(Held::Exclusive)));
+        // Another open of the file, as another process would have, cannot share it
+        let mut other = CoordLock::new(
+            Arc::new(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .unwrap(),
+            ),
+            WRITER_BYTE,
+        );
+        assert_eq!(other.try_shared().unwrap(), Acquire::Busy);
+        // A second connection in this process shares the role
+        let b = acquire(&path, true, true).unwrap();
+        assert_eq!(roles(&b), (0, 2, Some(Held::None), Some(Held::Exclusive)));
+        release_not_last(&b, Role::ReadWrite);
+        release(&a, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+        assert_eq!(roles(&a), (0, 0, Some(Held::None), Some(Held::None)));
+        assert_eq!(other.try_shared().unwrap(), Acquire::Acquired);
+    }
+
+    #[test]
+    fn single_writer_is_refused_at_once_by_a_writer_elsewhere() {
+        let (_dir, path) = scratch();
+        let _writer = held_elsewhere_shared(&path, WRITER_BYTE);
+        let start = Instant::now();
+        let err = acquire(&path, true, true).expect_err("the writer got in");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(last_refusal(&path), Some(OpenRefusal::OtherWriter));
+        let id = FileId::of_path(&path).unwrap();
+        assert_eq!(count(&id), 0);
+        assert_eq!(roles(&id), (0, 0, Some(Held::None), Some(Held::None)));
+        assert_eq!(close_outcome(&path), None);
+    }
+
+    #[test]
+    fn plain_writer_waits_for_a_single_writer_elsewhere_and_names_it() {
+        let (_dir, path) = scratch();
+        let file = OpenOptions::new().read(true).write(true).open(&path);
+        let mut single = CoordLock::new(Arc::new(file.unwrap()), WRITER_BYTE);
+        assert_eq!(single.try_exclusive().unwrap(), Acquire::Acquired);
+        let err = acquire(&path, true, false).expect_err("the writer got in");
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert!(err.to_string().contains("open for writing"), "{err}");
+        assert_eq!(last_refusal(&path), Some(OpenRefusal::OtherWriter));
+        // The next read-write open clears it
+        single.release().unwrap();
+        let rw = acquire(&path, true, false).unwrap();
+        assert_eq!(last_refusal(&path), None);
+        release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+    }
+
+    #[test]
+    fn single_writer_does_not_affect_readers() {
+        let (_dir, path) = scratch();
+        let rw = acquire(&path, true, true).unwrap();
+        let ro = acquire(&path, false, true).unwrap();
+        assert!(!try_immutable(&ro).unwrap());
+        release_not_last(&ro, Role::ReadOnly);
         release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
     }
 
@@ -1179,7 +1308,7 @@ mod tests {
     fn timed_out_writer_leaves_no_outcome() {
         let (_dir, path) = scratch();
         let _reader = held_elsewhere_shared(&path, READER_BYTE);
-        let err = acquire(&path, true).expect_err("the writer got in");
+        let err = acquire(&path, true, false).expect_err("the writer got in");
         assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
         assert_eq!(close_outcome(&path), None);
     }
@@ -1187,10 +1316,10 @@ mod tests {
     #[test]
     fn timed_out_writer_keeps_the_earlier_outcome() {
         let (_dir, path) = scratch();
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
         release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         let _reader = held_elsewhere_shared(&path, READER_BYTE);
-        acquire(&path, true).expect_err("the writer got in");
+        acquire(&path, true, false).expect_err("the writer got in");
         assert_eq!(close_outcome(&path), Some(CloseOutcome::NotRequested));
     }
 
@@ -1198,7 +1327,7 @@ mod tests {
     fn failed_reader_unlock_lets_the_writer_byte_go() {
         let (_dir, path) = scratch();
         crate::lock::fail_unlock(Some(READER_BYTE));
-        let err = acquire(&path, true).expect_err("the open succeeded");
+        let err = acquire(&path, true, false).expect_err("the open succeeded");
         crate::lock::fail_unlock(None);
         assert_eq!(err.kind(), std::io::ErrorKind::Other);
         let id = FileId::of_path(&path).unwrap();
@@ -1206,7 +1335,7 @@ mod tests {
         let (_, writers, _, writer) = roles(&id);
         assert_eq!((writers, writer), (0, Some(Held::None)));
         // Once unlocking works again, the next writer clears the stuck reader byte
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
         assert_eq!(roles(&rw), (0, 1, Some(Held::None), Some(Held::Shared)));
         release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
     }
@@ -1214,7 +1343,7 @@ mod tests {
     #[test]
     fn failed_writer_unlock_is_reported_and_recovers() {
         let (_dir, path) = scratch();
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
         crate::lock::fail_unlock(Some(WRITER_BYTE));
         let outcome = release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         crate::lock::fail_unlock(None);
@@ -1222,7 +1351,7 @@ mod tests {
             matches!(&outcome, CloseOutcome::Failed { message, .. } if message.contains("writer byte")),
             "{outcome:?}"
         );
-        let rw = acquire(&path, true).unwrap();
+        let rw = acquire(&path, true, false).unwrap();
         release(&rw, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(roles(&rw), (0, 0, Some(Held::None), Some(Held::None)));
     }

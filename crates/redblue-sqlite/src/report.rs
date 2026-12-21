@@ -50,3 +50,27 @@ pub enum CloseOutcome {
 pub fn close_outcome(path: impl AsRef<Path>) -> Option<CloseOutcome> {
     crate::registry::last_outcome(path.as_ref())
 }
+
+/// Why the VFS refused a read-write open with `SQLITE_BUSY`, as reported by
+/// [`open_refusal`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum OpenRefusal {
+    /// Another process has the file open for writing, and this open or that process uses
+    /// [`Options::single_writer`](crate::Options::single_writer). A single-writer open is
+    /// refused at once; one without the option waits 5 seconds first.
+    OtherWriter,
+    /// An immutable reader had the file open for longer than the open waits (5 seconds).
+    ImmutableReader,
+}
+
+/// Why the last read-write open of the file at `path` in this process was refused by the
+/// VFS, for telling a `SQLITE_BUSY` from the open apart.
+///
+/// `None` when that open was not refused by the VFS (a `SQLITE_BUSY` from SQLite's own locks
+/// reads as `None`), when no connection in this process opened the file for writing through
+/// the redblue VFS, or when the file cannot be found. Each read-write open clears it first, so
+/// ask right after the open fails. Two paths to the same file give the same answer.
+pub fn open_refusal(path: impl AsRef<Path>) -> Option<OpenRefusal> {
+    crate::registry::last_refusal(path.as_ref())
+}
