@@ -316,8 +316,8 @@ fn is_read_only_refusal(err: &io::Error) -> bool {
 ///
 /// A writable connection then takes the writer role (ADR-005 section 3): it waits until no
 /// immutable reader has the file open, here or in another process, and holds the writer byte
-/// until it closes: shared, or exclusively with `single_writer` (DRAFT-36-redblue-sqlite-single-writer), so
-/// no other process can write meanwhile. `WouldBlock` after [`LOCK_TIMEOUT`], or at once when
+/// until it closes: shared, or exclusively with `single_writer`
+/// (ADR-007-redblue-sqlite-single-writer), so no other process can write meanwhile. `WouldBlock` after [`LOCK_TIMEOUT`], or at once when
 /// `single_writer` finds another process writing, with nothing registered and the reason
 /// kept for [`last_refusal`].
 pub(crate) fn acquire(path: &Path, writable: bool, single_writer: bool) -> io::Result<FileId> {
