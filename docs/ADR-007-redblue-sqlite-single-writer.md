@@ -78,10 +78,16 @@ single-writer process has it waits the usual 5 seconds and then fails with
 longer blames an immutable reader. The other way round, a single-writer open
 is refused while a process without the option is writing.
 
-Inside one process, the first read-write connection decides how the byte is
-held. A single-writer connection that joins read-write connections opened
-without the option in the same process shares their byte as it is, shared.
-Registering one VFS per file is the expected use.
+Inside one process, a single-writer connection that joins read-write
+connections opened without the option makes their shared byte exclusive. If
+another process holds the byte too, the open is refused as in section 2 and
+the connections already open keep their shared byte. Once exclusive, the byte
+stays so until the last read-write connection in the process closes, also if
+the single-writer one closes first.
+
+(Changed 2026-12-22, [#40](https://github.com/lambdanature/redblue/issues/40):
+at first the byte stayed shared in this case, so other processes could still
+write.)
 
 ## Options Considered
 
@@ -102,10 +108,17 @@ option is for: two updates that run in turns. The caller can retry itself.
 
 ### Upgrading a shared byte inside one process
 
-A single-writer connection could try to upgrade a byte this process holds
-shared. Where upgrading does not keep the lock (Windows) another process can
-get in between, and the case needs two VFS registrations for one file. Left
-out.
+At first left out: the case needs two VFS registrations for one file, and
+Windows can only upgrade by letting go of the lock for a moment. Added with
+#40, because that moment turned out to be safe. Every connection that takes or
+probes the writer byte takes the reader byte first (ADR-005 section 3), and
+the upgrade holds the reader byte exclusively until it is done, so no other
+process can get in between.
+
+When the single-writer connection closes before the others, the byte could go
+back to shared. That would need a second count, and a connection without the
+option that joins a single-writer one already keeps the byte exclusive to the
+end. So both orders behave the same.
 
 ## Consequences
 
