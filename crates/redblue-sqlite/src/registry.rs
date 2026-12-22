@@ -60,8 +60,9 @@ struct Entry {
     /// The reader byte, on the active handle: shared while `immutable > 0`, exclusive for a
     /// moment while a read-write connection opens.
     reader: Option<CoordLock>,
-    /// The writer byte, on the read-write handle: shared while `writers > 0`. Made on the
-    /// read-only handle when there is no other, for probing only.
+    /// The writer byte, on the read-write handle: held while `writers > 0`, exclusively once
+    /// one of them asked for `single_writer`, else shared. Made on the read-only handle when
+    /// there is no other, for probing only.
     writer: Option<CoordLock>,
     /// The immutable connections this process has open on the file.
     immutable: usize,
@@ -393,10 +394,15 @@ enum Taken {
 /// exclusively for a moment, then the writer byte, shared or with `single_writer`
 /// exclusively. `Busy` with the reason if another process is in the way. Without a
 /// read-write handle this process cannot write the file, and without byte-range locks
-/// nothing can be told, so then only the count applies. Inside this process the first writer
-/// decides how the byte is held; later ones share it as it is.
+/// nothing can be told, so then only the count applies.
+///
+/// Inside this process later writers share the byte as the first one took it, except that one
+/// with `single_writer` makes a shared byte exclusive. It then stays so until the last writer
+/// here closes. Where that lets go of the byte for a moment (Windows), no other process can
+/// take it in between: every opener takes the reader byte first, which is held here meanwhile.
 fn take_writer(entry: &mut Entry, single_writer: bool) -> io::Result<Taken> {
-    if entry.writers == 0
+    let exclusive = entry.writer.as_ref().map(CoordLock::held) == Some(Held::Exclusive);
+    if (entry.writers == 0 || (single_writer && !exclusive))
         && let Some(rw) = entry.rw.as_ref()
     {
         let reader = lock_on(&mut entry.reader, rw, READER_BYTE);
@@ -413,9 +419,13 @@ fn take_writer(entry: &mut Entry, single_writer: bool) -> io::Result<Taken> {
         };
         if let Err(err) = entry.reader.as_mut().map_or(Ok(()), CoordLock::release) {
             // The writer byte held with no writer counted would keep immutable readers
-            // elsewhere out until this process exits
+            // elsewhere out until this process exits. Writers already here keep it shared
             if let (Ok(Acquire::Acquired), Some(writer)) = (&taken, entry.writer.as_mut()) {
-                let _ = writer.release();
+                let _ = if entry.writers == 0 {
+                    writer.release()
+                } else {
+                    writer.downgrade()
+                };
             }
             return Err(err);
         }
@@ -1179,6 +1189,88 @@ mod tests {
         release(&a, Role::ReadWrite, |_| CloseOutcome::NotRequested);
         assert_eq!(roles(&a), (0, 0, Some(Held::None), Some(Held::None)));
         assert_eq!(other.try_shared().unwrap(), Acquire::Acquired);
+    }
+
+    #[test]
+    fn single_writer_joining_a_plain_writer_takes_the_byte_exclusively() {
+        let (_dir, path) = scratch();
+        let plain = acquire(&path, true, false).unwrap();
+        assert_eq!(roles(&plain), (0, 1, Some(Held::None), Some(Held::Shared)));
+        let single = acquire(&path, true, true).unwrap();
+        assert_eq!(
+            roles(&single),
+            (0, 2, Some(Held::None), Some(Held::Exclusive))
+        );
+        let file = OpenOptions::new().read(true).write(true).open(&path);
+        let mut other = CoordLock::new(Arc::new(file.unwrap()), WRITER_BYTE);
+        assert_eq!(other.try_shared().unwrap(), Acquire::Busy);
+        // It stays exclusive until the last writer here closes
+        release_not_last(&single, Role::ReadWrite);
+        assert_eq!(other.try_shared().unwrap(), Acquire::Busy);
+        release(&plain, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+        assert_eq!(other.try_shared().unwrap(), Acquire::Acquired);
+    }
+
+    #[test]
+    fn refused_single_writer_leaves_the_plain_writer_its_shared_byte() {
+        let (_dir, path) = scratch();
+        let plain = acquire(&path, true, false).unwrap();
+        let _writer = held_elsewhere_shared(&path, WRITER_BYTE);
+        let start = Instant::now();
+        let err = acquire(&path, true, true).expect_err("the writer got in");
+        assert!(
+            start.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!(last_refusal(&path), Some(OpenRefusal::OtherWriter));
+        assert_eq!(count(&plain), 1);
+        assert_eq!(roles(&plain), (0, 1, Some(Held::None), Some(Held::Shared)));
+        release(&plain, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+    }
+
+    #[test]
+    fn single_writer_upgrades_only_while_no_other_process_is_opening() {
+        let (_dir, path) = scratch();
+        let plain = acquire(&path, true, false).unwrap();
+        // Another process opening the file holds the reader byte for a moment
+        let mut opening = held_elsewhere_shared(&path, READER_BYTE);
+        let upgrade = {
+            let path = path.clone();
+            thread::spawn(move || acquire(&path, true, true).unwrap())
+        };
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(roles(&plain), (0, 1, Some(Held::None), Some(Held::Shared)));
+        opening.release().unwrap();
+        let single = upgrade.join().unwrap();
+        assert_eq!(
+            roles(&single),
+            (0, 2, Some(Held::None), Some(Held::Exclusive))
+        );
+        release_not_last(&single, Role::ReadWrite);
+        release(&plain, Role::ReadWrite, |_| CloseOutcome::NotRequested);
+    }
+
+    #[test]
+    fn failed_reader_unlock_gives_the_plain_writer_its_shared_byte_back() {
+        let (_dir, path) = scratch();
+        let plain = acquire(&path, true, false).unwrap();
+        crate::lock::fail_unlock(Some(READER_BYTE));
+        let err = acquire(&path, true, true).expect_err("the open succeeded");
+        crate::lock::fail_unlock(None);
+        assert_eq!(err.kind(), std::io::ErrorKind::Other);
+        assert_eq!(count(&plain), 1);
+        let (_, writers, _, writer) = roles(&plain);
+        assert_eq!((writers, writer), (1, Some(Held::Shared)));
+        // The next single writer clears the stuck reader byte
+        let single = acquire(&path, true, true).unwrap();
+        assert_eq!(
+            roles(&single),
+            (0, 2, Some(Held::None), Some(Held::Exclusive))
+        );
+        release_not_last(&single, Role::ReadWrite);
+        release(&plain, Role::ReadWrite, |_| CloseOutcome::NotRequested);
     }
 
     #[test]
