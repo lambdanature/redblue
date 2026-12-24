@@ -78,5 +78,5 @@ version is already on crates.io.
 ## Action items
 
 1. [x] Add `publish.yml` and the release steps to the README.
-2. [ ] Owner sets up trusted publishing and the `release` environment.
-3. [ ] First release through the workflow.
+2. [x] Owner sets up trusted publishing and the `release` environment.
+3. [x] First release through the workflow.
